@@ -1,0 +1,26 @@
+{
+  "$schema": "../schemas/project.schema.json",
+  "project_id": "p_m3ad",
+  "author": {
+    "id": "1158432835"
+  },
+  "entry": "main.lua",
+  "version": "1.0.0",
+  "taptap_publish": {
+    "title": "问道仙境",
+    "description": "仙侠回合制MMORPG，五行门派、宠物修炼、帮派竞技，重温经典问道体验",
+    "category": "rpg",
+    "screen_orientation": "portrait",
+    "collection_type": "sce",
+    "trial_note": "仙侠回合制RPG，竖屏操作",
+    "app_platforms": "1,2",
+    "developer_id": 398680
+  },
+  "assets": {
+    "icon": "",
+    "screenshots": [],
+    "promotional_image": ""
+  },
+  "entry@client": "main.lua",
+  "entry@server": "main.lua"
+}

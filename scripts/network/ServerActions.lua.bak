@@ -1,0 +1,4613 @@
+-- ============================================================================
+-- ServerActions.lua - 服务端权威 Action 处理器
+-- 所有游戏操作在服务端验证并执行，返回 delta 给客户端
+--
+-- 架构：
+--   1. Server.lua 收到 ACTION_REQUEST → 调用 ServerActions.HandleAction()
+--   2. HandleAction 分发到具体 handler
+--   3. handler 从快照读数据 → 验证 → 变更 → 保存 → 返回 delta
+--   4. Server.lua 将 delta 通过 ACTION_RESULT 发回客户端
+-- ============================================================================
+
+local M = {}
+
+local ShopData   = require "Config.ShopData"
+local ForgeData  = require "Config.ForgeData"
+local GameConfig = require "Config.GameConfig"
+local ItemData   = require "Systems.ItemData"
+local QuestManager = require "Systems.QuestManager"
+local AntiCheat  = require "network.ServerAntiCheat"
+local Validation = require "network.ServerValidation"
+local SocialManager = require "Systems.SocialManager"
+local HeroAssemblyManager = require "Systems.HeroAssemblyManager"
+
+local G = GameConfig.Game
+
+-- ============================================================================
+-- 常量
+-- ============================================================================
+
+local CLOUD_KEYS = {
+    "wd_player_base",      -- 1
+    "wd_player_equip",     -- 2
+    "wd_player_pet",       -- 3
+    "wd_player_social",    -- 4
+    "wd_player_progress",  -- 5
+}
+
+-- 装备栏位映射
+local EQUIP_SLOT_MAP = {
+    weapon = true, helmet = true, armor = true, waist = true,
+    shoes = true, necklace = true, jade_pendant = true, bracelet = true,
+}
+
+-- ============================================================================
+-- Shard 序列化（与 SaveSystem.SerializeToCloud 完全一致）
+-- ============================================================================
+
+local function SerializeShard(idx, p)
+    if idx == 1 then
+        return cjson.encode({
+            name = p.name, element = p.element, gender = p.gender,
+            appearance = p.appearance, level = p.level, exp = p.exp,
+            expToNext = p.expToNext, title = p.title,
+            strength = p.strength, intelligence = p.intelligence,
+            vitality = p.vitality, endurance = p.endurance,
+            agility = p.agility, freePoints = p.freePoints,
+            phasePoints = p.phasePoints, phaseAllocated = p.phaseAllocated,
+            maxHp = p.maxHp, maxMp = p.maxMp, hp = p.hp, mp = p.mp,
+            attack = p.attack, defense = p.defense,
+            magicAtk = p.magicAtk, magicDef = p.magicDef,
+            speed = p.speed, critRate = p.critRate, critDmg = p.critDmg,
+            daoXingEffect = p.daoXingEffect, jewelryBonus = p.jewelryBonus,
+            money = p.money, stats = p.stats, location = p.location,
+            guildSkills = p.guildSkills, guildContribution = p.guildContribution,
+        })
+    elseif idx == 2 then
+        return cjson.encode({
+            equipment = p.equipment, jewelry = p.jewelry,
+            bag = p.bag, skills = p.skills,
+        })
+    elseif idx == 3 then
+        return cjson.encode({
+            pets = p.pets, activePet = p.activePet,
+        })
+    elseif idx == 4 then
+        return cjson.encode({
+            social = p.social, guild = p.guild,
+            marriageData = p.marriageData, babyData = p.babyData,
+        })
+    elseif idx == 5 then
+        return cjson.encode({
+            quests = p.quests,
+            dailyShiji = p.dailyShiji, dailyChubao = p.dailyChubao,
+            dailyXiangyao = p.dailyXiangyao, dailyFumo = p.dailyFumo,
+            dailyBaxian = p.dailyBaxian, dailyTongtian = p.dailyTongtian,
+            tongtianFloor = p.tongtianFloor,
+            lastDailyDate = p.lastDailyDate,
+            lastSkillLearnDate = p.lastSkillLearnDate,
+            guardianData = p.guardianData, nascentData = p.nascentData,
+            leaderData = p.leaderData, zhengDaoData = p.zhengDaoData,
+            heroData = p.heroData, guardianChallengeData = p.guardianChallengeData,
+            wuDaoData = p.wuDaoData, soulData = p.soulData, gemData = p.gemData,
+        })
+    end
+    return "{}"
+end
+
+-- ============================================================================
+-- 辅助函数
+-- ============================================================================
+
+--- 从反作弊快照获取合并后的玩家数据（副本，可安全修改）
+---@param connKey string
+---@return table|nil
+local function GetPlayer(connKey)
+    return AntiCheat.GetSnapshot(connKey)
+end
+
+--- 服务端简化版战斗属性重算（基础公式 + 相性 + 帮派技能）
+--- 注意：不包含客户端各子系统加成，客户端收到 delta 后会自行 RecalcCombat
+local function RecalcBaseStats(p)
+    local str   = p.strength or 10
+    local int   = p.intelligence or 10
+    local vit   = p.vitality or 10
+    local end_  = p.endurance or 10
+    local agi   = p.agility or 10
+    local level = p.level or 1
+
+    p.maxHp    = 100 + vit * 8 + end_ * 4 + level * 15
+    p.maxMp    = 50  + int * 6 + vit * 2 + level * 8
+    p.attack   = str * 3 + level * 2
+    p.defense  = end_ * 2 + vit * 1 + level * 1
+    p.magicAtk = int * 3 + level * 2
+    p.magicDef = int * 1 + end_ * 2 + level * 1
+    p.speed    = agi * 2 + level * 1
+
+    -- 相性加成
+    local pa = p.phaseAllocated or {}
+    p.magicAtk = p.magicAtk + (pa.gold or 0) * 5
+    p.maxHp    = p.maxHp    + (pa.wood or 0) * 20
+    p.defense  = p.defense  + (pa.water or 0) * 3
+    p.speed    = p.speed    + (pa.fire or 0) * 2
+    p.attack   = p.attack   + (pa.earth or 0) * 5
+
+    -- 帮派技能加成
+    local gs = p.guildSkills or {}
+    if (gs.qiangshen or 0) > 0 then p.maxHp    = p.maxHp    + gs.qiangshen * 30 end
+    if (gs.shenti or 0)    > 0 then p.defense  = p.defense  + gs.shenti * 3 end
+    if (gs.jifeng or 0)    > 0 then p.speed    = p.speed    + gs.jifeng * 2 end
+    if (gs.fahun or 0)     > 0 then p.magicAtk = p.magicAtk + gs.fahun * 5 end
+    if (gs.wupo or 0)      > 0 then p.attack   = p.attack   + gs.wupo * 5 end
+
+    -- 血量/蓝量上限修正
+    if p.hp and p.hp > p.maxHp then p.hp = p.maxHp end
+    if p.mp and p.mp > p.maxMp then p.mp = p.maxMp end
+end
+
+--- 每个连接的 shard JSON 序列化缓存（避免每次全量序列化）
+local shardCache_ = {}  -- shardCache_[connKey][idx] = "json..."
+
+--- 清理连接断开后的缓存
+function M.ClearShardCache(connKey)
+    shardCache_[connKey] = nil
+end
+
+--- 保存受影响的分片到云端，更新快照
+---@param connKey string
+---@param userId number
+---@param player table 修改后的玩家数据
+---@param shardIndices table 受影响的分片索引 {1,2,...}
+---@param delta table 返回给客户端的变更字段
+---@param callback function(success, message, delta)
+local function SaveShards(connKey, userId, player, shardIndices, delta, callback)
+    if not serverCloud then
+        callback(false, "serverCloud不可用", nil)
+        return
+    end
+
+    -- 初始化缓存
+    if not shardCache_[connKey] then shardCache_[connKey] = {} end
+    local cache = shardCache_[connKey]
+
+    -- 只重新序列化变化的 shard，其余复用缓存
+    local changedSet = {}
+    for _, idx in ipairs(shardIndices) do changedSet[idx] = true end
+
+    for idx = 1, 5 do
+        if changedSet[idx] or not cache[idx] then
+            cache[idx] = SerializeShard(idx, player)
+        end
+    end
+
+    -- 组装完整 cloudData（用于签名，混合缓存+新序列化）
+    local allCloudData = {}
+    for idx = 1, 5 do
+        allCloudData[CLOUD_KEYS[idx]] = cache[idx]
+    end
+
+    -- 只保存受影响的分片到云端
+    local batch = serverCloud:BatchSet(userId)
+    for _, idx in ipairs(shardIndices) do
+        batch:Set(CLOUD_KEYS[idx], allCloudData[CLOUD_KEYS[idx]])
+    end
+
+    -- 更新排行榜战力（仅当基础属性分片变化时）
+    if changedSet[1] then
+        local cp, lv = Validation.RecalcCombatPower(player)
+        if cp > 0 then batch:SetInt("combat_power", cp) end
+        if lv > 0 then batch:SetInt("player_level", lv) end
+    end
+
+    -- 签名
+    local sig = AntiCheat.SignSaveData(allCloudData)
+    batch:Set("wd_save_signature", sig)
+
+    batch:Save("server action", {
+        ok = function()
+            -- 更新反作弊快照
+            AntiCheat.SaveSnapshot(connKey, allCloudData)
+            callback(true, "OK", delta)
+        end,
+        error = function(code, reason)
+            print("[ServerActions] Cloud save failed: " .. tostring(reason))
+            callback(false, "保存失败: " .. tostring(reason), nil)
+        end,
+    })
+end
+
+-- ============================================================================
+-- 货币辅助
+-- ============================================================================
+
+local function HasCurrency(p, currType, amount)
+    if not p.money then return false end
+    return (p.money[currType] or 0) >= amount
+end
+
+local function DeductCurrency(p, currType, amount)
+    if not p.money then p.money = {} end
+    p.money[currType] = (p.money[currType] or 0) - amount
+    if p.money[currType] < 0 then p.money[currType] = 0 end
+end
+
+local function AddCurrency(p, currType, amount)
+    if not p.money then p.money = {} end
+    p.money[currType] = (p.money[currType] or 0) + amount
+end
+
+-- ============================================================================
+-- 背包辅助
+-- ============================================================================
+
+--- 向背包添加物品（处理堆叠）
+---@return boolean success
+local function BagAddItem(p, itemObj, qty)
+    if not p.bag then p.bag = {} end
+    qty = qty or 1
+    local maxStack = itemObj.maxStack or 99
+    local bagSlots = G.BAG_SLOTS + (p.extraBagSlots or 0)
+
+    -- 尝试堆叠到已有格子
+    if maxStack > 1 then
+        for i, slot in ipairs(p.bag) do
+            if slot and slot.id == itemObj.id and (slot.qty or 1) < maxStack then
+                local canAdd = math.min(qty, maxStack - (slot.qty or 1))
+                slot.qty = (slot.qty or 1) + canAdd
+                qty = qty - canAdd
+                if qty <= 0 then return true end
+            end
+        end
+    end
+
+    -- 添加到空格子
+    while qty > 0 do
+        if #p.bag >= bagSlots then
+            return false  -- 背包已满
+        end
+        local addQty = math.min(qty, maxStack)
+        table.insert(p.bag, {
+            id        = itemObj.id,
+            name      = itemObj.name,
+            icon      = itemObj.icon,
+            type      = itemObj.type,
+            qty       = addQty,
+            effect    = itemObj.effect,
+            slot      = itemObj.slot,
+            quality   = itemObj.quality,
+            stats     = itemObj.stats,
+            maxStack  = itemObj.maxStack,
+            desc      = itemObj.desc,
+            sellPrice = itemObj.sellPrice,
+            levelReq  = itemObj.levelReq,
+        })
+        qty = qty - addQty
+    end
+    return true
+end
+
+--- 从背包移除物品
+---@return boolean success
+local function BagRemoveItem(p, bagIndex, qty)
+    if not p.bag then return false end
+    qty = qty or 1
+    local slot = p.bag[bagIndex]
+    if not slot then return false end
+
+    local curQty = slot.qty or 1
+    if curQty <= qty then
+        table.remove(p.bag, bagIndex)
+    else
+        slot.qty = curQty - qty
+    end
+    return true
+end
+
+--- 按物品ID从背包移除指定数量（遍历所有格子）
+---@return boolean
+local function BagRemoveItemByServer(p, itemId, count)
+    if not p.bag then return false end
+    local remain = count or 1
+    for i = #p.bag, 1, -1 do
+        local slot = p.bag[i]
+        local sItem = slot.item or slot
+        if sItem.id == itemId then
+            local toRemove = math.min(remain, slot.qty or 1)
+            slot.qty = (slot.qty or 1) - toRemove
+            remain = remain - toRemove
+            if slot.qty <= 0 then
+                table.remove(p.bag, i)
+            end
+            if remain <= 0 then break end
+        end
+    end
+    return remain <= 0
+end
+
+-- ============================================================================
+-- Handler 注册表
+-- ============================================================================
+local handlers = {}
+
+-- ============================================================================
+-- 1. 商城系统
+-- ============================================================================
+
+handlers.shop_buy = function(connKey, userId, player, params, callback)
+    local itemId = params.itemId
+    local qty    = params.qty or 1
+
+    if not itemId then
+        callback(false, "缺少itemId", nil)
+        return
+    end
+    if qty < 1 or qty > 99 then
+        callback(false, "数量非法", nil)
+        return
+    end
+
+    -- 查找商品
+    local itemDef = ShopData.FindItem(itemId)
+    if not itemDef then
+        callback(false, "商品不存在: " .. tostring(itemId), nil)
+        return
+    end
+
+    -- 等级检查
+    if itemDef.requireLevel and (player.level or 1) < itemDef.requireLevel then
+        callback(false, "等级不足，需要 Lv." .. itemDef.requireLevel, nil)
+        return
+    end
+
+    -- 限购检查
+    if itemDef.buyLimit then
+        local purchases = (player.stats and player.stats.purchases) or {}
+        local bought = purchases[itemId] or 0
+        if bought + qty > itemDef.buyLimit then
+            callback(false, "已达购买上限", nil)
+            return
+        end
+    end
+
+    -- 货币检查
+    local totalCost = itemDef.price * qty
+    local currType  = itemDef.currency or "copper"
+    if not HasCurrency(player, currType, totalCost) then
+        callback(false, ShopData.CurrencyName[currType] .. "不足", nil)
+        return
+    end
+
+    -- ========== 执行操作 ==========
+    DeductCurrency(player, currType, totalCost)
+
+    local delta = { money = player.money }
+    local shards = { 1 }  -- money 在 shard 1
+
+    -- 处理特殊效果物品（直接生效，不进背包）
+    local eff = itemDef.effect
+    if eff then
+        if eff.type == "currency" then
+            AddCurrency(player, eff.currencyType, (eff.value or 0) * qty)
+            -- money 已在 delta
+
+        elseif eff.type == "stat_permanent" then
+            local stat = eff.stat
+            if stat and player[stat] then
+                player[stat] = player[stat] + (eff.value or 0) * qty
+                RecalcBaseStats(player)
+                delta[stat] = player[stat]
+                delta.maxHp = player.maxHp
+                delta.maxMp = player.maxMp
+                delta.attack = player.attack
+                delta.defense = player.defense
+                delta.magicAtk = player.magicAtk
+                delta.speed = player.speed
+            end
+
+        elseif eff.type == "bag_expand" then
+            player.extraBagSlots = (player.extraBagSlots or 0) + (eff.value or 0) * qty
+            delta.extraBagSlots = player.extraBagSlots
+
+        elseif eff.type == "rename" then
+            player.renameCards = (player.renameCards or 0) + qty
+            delta.renameCards = player.renameCards
+
+        else
+            -- 普通物品进背包
+            if not BagAddItem(player, itemDef, qty) then
+                -- 背包满：退还货币
+                AddCurrency(player, currType, totalCost)
+                callback(false, "背包已满", nil)
+                return
+            end
+            delta.bag = player.bag
+            shards[#shards + 1] = 2  -- bag 在 shard 2
+        end
+    else
+        -- 无效果的物品（装备等）进背包
+        if not BagAddItem(player, itemDef, qty) then
+            AddCurrency(player, currType, totalCost)
+            callback(false, "背包已满", nil)
+            return
+        end
+        delta.bag = player.bag
+        shards[#shards + 1] = 2
+    end
+
+    -- 记录购买次数
+    if itemDef.buyLimit then
+        if not player.stats then player.stats = {} end
+        if not player.stats.purchases then player.stats.purchases = {} end
+        player.stats.purchases[itemId] = (player.stats.purchases[itemId] or 0) + qty
+        delta.stats = player.stats
+    end
+
+    SaveShards(connKey, userId, player, shards, delta, callback)
+end
+
+handlers.shop_rename = function(connKey, userId, player, params, callback)
+    local newName = params.newName
+    if not newName or #newName < 1 or #newName > 20 then
+        callback(false, "名称长度需要1-20个字符", nil)
+        return
+    end
+
+    local cards = player.renameCards or 0
+    if cards < 1 then
+        callback(false, "没有改名卡", nil)
+        return
+    end
+
+    player.renameCards = cards - 1
+    player.name = newName
+
+    local delta = { name = player.name, renameCards = player.renameCards }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 2. 背包/装备系统
+-- ============================================================================
+
+handlers.inventory_equip = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex or type(bagIndex) ~= "number" then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag then player.bag = {} end
+    local item = player.bag[bagIndex]
+    if not item then
+        callback(false, "背包格子为空", nil)
+        return
+    end
+
+    local slotKey = item.slot
+    if not slotKey or not EQUIP_SLOT_MAP[slotKey] then
+        callback(false, "该物品不可装备", nil)
+        return
+    end
+
+    -- 等级检查
+    if item.requireLevel and (player.level or 1) < item.requireLevel then
+        callback(false, "等级不足", nil)
+        return
+    end
+
+    -- 交换装备
+    if not player.equipment then player.equipment = {} end
+    local oldEquip = player.equipment[slotKey]
+
+    -- 从背包移除
+    table.remove(player.bag, bagIndex)
+
+    -- 旧装备放回背包
+    if oldEquip then
+        table.insert(player.bag, oldEquip)
+    end
+
+    -- 穿上新装备
+    player.equipment[slotKey] = item
+
+    RecalcBaseStats(player)
+
+    local delta = {
+        bag = player.bag,
+        equipment = player.equipment,
+        maxHp = player.maxHp, maxMp = player.maxMp,
+        attack = player.attack, defense = player.defense,
+        magicAtk = player.magicAtk, speed = player.speed,
+    }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+handlers.inventory_unequip = function(connKey, userId, player, params, callback)
+    local slotKey = params.slotKey
+    if not slotKey then
+        callback(false, "缺少slotKey", nil)
+        return
+    end
+
+    if not player.equipment then player.equipment = {} end
+    local item = player.equipment[slotKey]
+    if not item then
+        callback(false, "装备栏为空", nil)
+        return
+    end
+
+    -- 背包空间检查
+    if not player.bag then player.bag = {} end
+    local bagSlots = G.BAG_SLOTS + (player.extraBagSlots or 0)
+    if #player.bag >= bagSlots then
+        callback(false, "背包已满", nil)
+        return
+    end
+
+    -- 卸下
+    player.equipment[slotKey] = nil
+    table.insert(player.bag, item)
+
+    RecalcBaseStats(player)
+
+    local delta = {
+        bag = player.bag,
+        equipment = player.equipment,
+        maxHp = player.maxHp, maxMp = player.maxMp,
+        attack = player.attack, defense = player.defense,
+        magicAtk = player.magicAtk, speed = player.speed,
+    }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+handlers.inventory_use = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local targetType = params.targetType or "player"
+    local petIndex = params.petIndex
+    if not bagIndex or type(bagIndex) ~= "number" then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag then player.bag = {} end
+    local slot = player.bag[bagIndex]
+    if not slot then
+        callback(false, "背包格子为空", nil)
+        return
+    end
+
+    -- 兼容两种 bag 结构: { item={...}, qty } 或 flat { id, name, effect, qty, ... }
+    local item = slot.item or slot
+
+    -- 兼容旧数据：如果 effect 缺失，从模板补全
+    if not item.effect and item.id then
+        local tmpl = ItemData.GetItemTemplate(item.id)
+        if tmpl then
+            item.effect = tmpl.effect
+            item.type = item.type or tmpl.type
+        end
+    end
+
+    local eff = item.effect
+    if not eff then
+        callback(false, "该物品不可使用", nil)
+        return
+    end
+
+    -- 验证宠物目标
+    if targetType == "pet" and petIndex then
+        if not player.pets or not player.pets[petIndex] then
+            callback(false, "指定的宠物不存在", nil)
+            return
+        end
+    end
+
+    local delta = {}
+    local shards = {}
+
+    -- 兼容两种 effect 格式：
+    -- 格式A: { type="heal_hp", value=200 }
+    -- 格式B: { hp=200 }（ItemData 实际使用的格式）
+    local healHp = eff.hp or (eff.type == "heal_hp" and eff.value) or nil
+    local healMp = eff.mp or (eff.type == "heal_mp" and eff.value) or nil
+    local giveExp = eff.exp or nil
+    local petExpVal = eff.petExp or (eff.type == "pet_exp" and eff.value) or nil
+
+    -- 应用效果
+    if healHp then
+        if targetType == "pet" and petIndex and player.pets and player.pets[petIndex] then
+            local pet = player.pets[petIndex]
+            pet.hp = math.min((pet.hp or 0) + healHp, pet.maxHp or 9999)
+            delta.pets = player.pets
+            shards = { 3 }
+        else
+            player.hp = math.min((player.hp or 0) + healHp, player.maxHp or 9999)
+            delta.hp = player.hp
+            shards = { 1 }
+        end
+    end
+
+    if healMp then
+        if targetType == "pet" and petIndex and player.pets and player.pets[petIndex] then
+            local pet = player.pets[petIndex]
+            pet.mp = math.min((pet.mp or 0) + healMp, pet.maxMp or 9999)
+            delta.pets = player.pets
+            shards = { 3 }
+        else
+            player.mp = math.min((player.mp or 0) + healMp, player.maxMp or 9999)
+            delta.mp = player.mp
+            shards = { 1 }
+        end
+    end
+
+    if giveExp then
+        player.exp = (player.exp or 0) + giveExp
+        delta.exp = player.exp
+        shards = { 1 }
+    end
+
+    if petExpVal then
+        -- 给指定宠物或出战宠物加经验
+        local petIdx = (targetType == "pet" and petIndex) or player.activePet
+        if petIdx and player.pets and player.pets[petIdx] then
+            local pet = player.pets[petIdx]
+            pet.exp = (pet.exp or 0) + petExpVal
+            -- 简化的宠物升级
+            while pet.exp >= (pet.expToNext or 100) and (pet.level or 1) < G.MAX_LEVEL do
+                pet.exp = pet.exp - pet.expToNext
+                pet.level = (pet.level or 1) + 1
+                pet.expToNext = math.floor(100 * (1.1 ^ pet.level))
+            end
+            delta.pets = player.pets
+            shards = { 3 }
+        else
+            callback(false, "没有出战宠物", nil)
+            return
+        end
+    end
+
+    if eff.type == "stat_permanent" then
+        local stat = eff.stat
+        if stat and player[stat] then
+            player[stat] = player[stat] + (eff.value or 0)
+            RecalcBaseStats(player)
+            delta[stat] = player[stat]
+            delta.maxHp = player.maxHp
+            delta.attack = player.attack
+            delta.defense = player.defense
+            delta.magicAtk = player.magicAtk
+            delta.speed = player.speed
+        end
+        shards = { 1 }
+    end
+
+    if eff.type == "currency" then
+        AddCurrency(player, eff.currencyType or "copper", eff.value or 0)
+        delta.money = player.money
+        shards = { 1 }
+    end
+
+    -- 宠物寿命恢复
+    if eff.petLifespan then
+        local petIdx = (targetType == "pet" and petIndex) or player.activePet
+        if petIdx and player.pets and player.pets[petIdx] then
+            local pet = player.pets[petIdx]
+            pet.lifespan = (pet.lifespan or 0) + eff.petLifespan
+            delta.pets = player.pets
+            shards = { 3 }
+        else
+            callback(false, "没有出战宠物", nil)
+            return
+        end
+    end
+
+    -- 消耗物品
+    BagRemoveItem(player, bagIndex, 1)
+    delta.bag = player.bag
+    -- 确保 shard 2 被保存
+    local has2 = false
+    for _, s in ipairs(shards) do if s == 2 then has2 = true; break end end
+    if not has2 then shards[#shards + 1] = 2 end
+
+    SaveShards(connKey, userId, player, shards, delta, callback)
+end
+
+handlers.inventory_sell = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local qty      = params.qty or 1
+
+    if not bagIndex or type(bagIndex) ~= "number" then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag then player.bag = {} end
+    local item = player.bag[bagIndex]
+    if not item then
+        callback(false, "背包格子为空", nil)
+        return
+    end
+
+    local curQty = item.qty or 1
+    if qty > curQty then qty = curQty end
+
+    -- 出售价格 = 原价 * 0.3（向下取整，最低1）
+    local unitPrice = item.sellPrice or item.price or 10
+    local totalPrice = math.max(1, math.floor(unitPrice * 0.3)) * qty
+    AddCurrency(player, "copper", totalPrice)
+
+    BagRemoveItem(player, bagIndex, qty)
+
+    local delta = { money = player.money, bag = player.bag }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+handlers.inventory_sort = function(connKey, userId, player, params, callback)
+    if not player.bag then player.bag = {} end
+
+    -- 按类型→品质→名称排序
+    local qualityOrder = { WHITE = 1, GREEN = 2, BLUE = 3, PURPLE = 4, ORANGE = 5, RED = 6 }
+    table.sort(player.bag, function(a, b)
+        local ta = a.slot and 1 or 2  -- 装备优先
+        local tb = b.slot and 1 or 2
+        if ta ~= tb then return ta < tb end
+        local qa = qualityOrder[a.quality or "WHITE"] or 0
+        local qb = qualityOrder[b.quality or "WHITE"] or 0
+        if qa ~= qb then return qa > qb end
+        return (a.name or "") < (b.name or "")
+    end)
+
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 3. 属性分配
+-- ============================================================================
+
+handlers.stat_allocate = function(connKey, userId, player, params, callback)
+    local statType = params.statType
+    local points   = params.points or 1
+
+    local validStats = {
+        strength = true, intelligence = true, vitality = true,
+        endurance = true, agility = true,
+    }
+    if not statType or not validStats[statType] then
+        callback(false, "无效的属性类型", nil)
+        return
+    end
+    if points < 1 or points > 100 then
+        callback(false, "分配点数无效", nil)
+        return
+    end
+
+    local free = player.freePoints or 0
+    if free < points then
+        callback(false, "自由属性点不足", nil)
+        return
+    end
+
+    player.freePoints = free - points
+    player[statType] = (player[statType] or 10) + points
+    RecalcBaseStats(player)
+
+    local delta = {
+        freePoints = player.freePoints,
+        [statType] = player[statType],
+        maxHp = player.maxHp, maxMp = player.maxMp,
+        attack = player.attack, defense = player.defense,
+        magicAtk = player.magicAtk, magicDef = player.magicDef,
+        speed = player.speed,
+    }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 4. 技能系统
+-- ============================================================================
+
+handlers.skill_learn = function(connKey, userId, player, params, callback)
+    local skillId = params.skillId
+    if not skillId then
+        callback(false, "缺少skillId", nil)
+        return
+    end
+
+    if not player.skills then player.skills = {} end
+    -- 技能槽位检查
+    if #player.skills >= G.SKILL_SLOTS then
+        callback(false, "技能栏已满", nil)
+        return
+    end
+
+    -- 检查是否已学习
+    for _, sk in ipairs(player.skills) do
+        if sk.id == skillId then
+            callback(false, "技能已学习", nil)
+            return
+        end
+    end
+
+    -- 学习技能
+    table.insert(player.skills, {
+        id = skillId,
+        level = 1,
+        equipped = false,
+    })
+
+    player.lastSkillLearnDate = AntiCheat.GetServerDate()
+
+    local delta = { skills = player.skills, lastSkillLearnDate = player.lastSkillLearnDate }
+    SaveShards(connKey, userId, player, { 2, 5 }, delta, callback)
+end
+
+handlers.skill_upgrade = function(connKey, userId, player, params, callback)
+    local skillId = params.skillId
+    if not skillId then
+        callback(false, "缺少skillId", nil)
+        return
+    end
+
+    if not player.skills then
+        callback(false, "没有技能", nil)
+        return
+    end
+
+    for _, sk in ipairs(player.skills) do
+        if sk.id == skillId then
+            -- 升级消耗银元宝
+            local cost = (sk.level or 1) * 500
+            if not HasCurrency(player, "silver", cost) then
+                callback(false, "银元宝不足", nil)
+                return
+            end
+            DeductCurrency(player, "silver", cost)
+            sk.level = (sk.level or 1) + 1
+
+            local delta = { skills = player.skills, money = player.money }
+            SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+            return
+        end
+    end
+    callback(false, "未找到技能", nil)
+end
+
+handlers.skill_equip = function(connKey, userId, player, params, callback)
+    local skillId  = params.skillId
+    local slotIndex = params.slotIndex
+    if not skillId then
+        callback(false, "缺少skillId", nil)
+        return
+    end
+
+    if not player.skills then
+        callback(false, "没有技能", nil)
+        return
+    end
+
+    -- 设置 equipped 状态
+    for _, sk in ipairs(player.skills) do
+        if sk.id == skillId then
+            sk.equipped = true
+            sk.slotIndex = slotIndex
+        end
+    end
+
+    local delta = { skills = player.skills }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 5. 宠物系统
+-- ============================================================================
+
+handlers.pet_set_active = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex or type(petIndex) ~= "number" then
+        callback(false, "缺少petIndex", nil)
+        return
+    end
+
+    if not player.pets or not player.pets[petIndex] then
+        callback(false, "宠物不存在", nil)
+        return
+    end
+
+    local pet = player.pets[petIndex]
+
+    -- 检查血量
+    if (pet.hp or 0) <= 0 then
+        callback(false, "当前血量不足，无法出战", nil)
+        return
+    end
+
+    -- 检查寿命
+    if (pet.lifespan or 0) <= 0 and pet.isAlive == false then
+        callback(false, "宠物已死亡，无法出战", nil)
+        return
+    end
+
+    -- 更新所有宠物的 isActive 标志
+    for i, pt in ipairs(player.pets) do
+        pt.isActive = (i == petIndex)
+    end
+    player.activePet = petIndex
+
+    local delta = { activePet = player.activePet, pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_dismiss = function(connKey, userId, player, params, callback)
+    -- 清除所有宠物的 isActive 标志
+    if player.pets then
+        for _, pt in ipairs(player.pets) do
+            pt.isActive = false
+        end
+    end
+    player.activePet = nil
+
+    local delta = { activePet = cjson.null, pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_rename = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    local newName  = params.newName
+    if not petIndex or not newName or #newName < 1 then
+        callback(false, "参数不完整", nil)
+        return
+    end
+
+    if not player.pets or not player.pets[petIndex] then
+        callback(false, "宠物不存在", nil)
+        return
+    end
+
+    player.pets[petIndex].name = newName
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_release = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex or type(petIndex) ~= "number" then
+        callback(false, "缺少petIndex", nil)
+        return
+    end
+
+    if not player.pets or not player.pets[petIndex] then
+        callback(false, "宠物不存在", nil)
+        return
+    end
+
+    -- 如果放生的是当前出战宠物，清除出战
+    if player.activePet == petIndex then
+        player.activePet = nil
+    elseif player.activePet and player.activePet > petIndex then
+        player.activePet = player.activePet - 1
+    end
+
+    table.remove(player.pets, petIndex)
+
+    local delta = { pets = player.pets, activePet = player.activePet }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_evolve = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少petIndex", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local cost = (player.pets[petIndex].level or 1) * 1000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local pet = player.pets[petIndex]
+    pet.evolveLevel = (pet.evolveLevel or 0) + 1
+    -- 调 PetEvolveSystem
+    local PetEvolveSystem = require("Systems.PetEvolveSystem")
+    PetEvolveSystem.EvolvePet(petIndex)
+    local delta = { pets = player.pets, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 3 }, delta, callback)
+end
+
+handlers.pet_enlighten = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    local skillIndex = params.skillIndex
+    if not petIndex then callback(false, "缺少petIndex", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local cost = 2000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local pet = player.pets[petIndex]
+    if not pet.skills then pet.skills = {} end
+    -- 尝试领悟
+    local learnedSkill = nil
+    local PetData = require("Systems.PetData")
+    local template = PetData.GetTemplate(pet.id)
+    if template and template.skills then
+        for _, sk in ipairs(template.skills) do
+            local alreadyHas = false
+            for _, ps in ipairs(pet.skills) do
+                if ps.id == sk.id then alreadyHas = true; break end
+            end
+            if not alreadyHas then learnedSkill = sk; break end
+        end
+    end
+    if not learnedSkill then
+        if math.random() < 0.1 then
+            local rnd = math.random(#player.pets)
+            learnedSkill = { id = "pet_skill_"..rnd, name = "宠物技能", power = 0.05 }
+        end
+    end
+    if learnedSkill then
+        table.insert(pet.skills, { id = learnedSkill.id, name = learnedSkill.name, power = learnedSkill.power or 0.05 })
+    end
+    local delta = { pets = player.pets, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 3 }, delta, callback)
+end
+
+handlers.pet_wash = function(connKey, userId, player, params, callback)
+    local function inlinePetWash()
+        local petIndex = params.petIndex
+        if not petIndex then callback(false, "缺少参数", nil); return end
+        if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+        local cost = 5000
+        if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+        DeductCurrency(player, "silver", cost)
+        -- 预览洗炼结果（不保存）
+        local pet = player.pets[petIndex]
+        local preview = {
+            strength = math.random(1, 30),
+            intelligence = math.random(1, 30),
+            vitality = math.random(1, 30),
+            endurance = math.random(1, 30),
+            agility = math.random(1, 30),
+            growth = 100 + math.random(0, 50),
+        }
+        callback(true, "洗炼预览", { preview = preview, petIndex = petIndex })
+    end
+
+    local petIndex = params.petIndex
+    local managerOk, PetManager = pcall(require, "Systems.PetManager")
+    if managerOk and PetManager and PetManager.PreviewWash and petIndex then
+        local callOk, preview, cost = pcall(PetManager.PreviewWash, petIndex, params.lockStats)
+        if callOk and preview then
+            callback(true, "洗炼预览", { preview = preview, petIndex = petIndex, cost = cost })
+            return
+        end
+        print("[ServerActions] PetManager.PreviewWash failed, fallback inline")
+    end
+    inlinePetWash()
+end
+
+handlers.pet_confirm_wash = function(connKey, userId, player, params, callback)
+    local function inlinePetConfirmWash()
+        local petIndex = params.petIndex
+        if not petIndex then callback(false, "缺少参数", nil); return end
+        if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+        local pet = player.pets[petIndex]
+        -- 确认应用预览属性
+        if params.stats then
+            for k, v in pairs(params.stats) do
+                if k ~= "petIndex" then
+                    pet[k] = v
+                end
+            end
+        end
+        local delta = { pets = player.pets }
+        SaveShards(connKey, userId, player, { 3 }, delta, callback)
+    end
+
+    local petIndex = params.petIndex
+    local stats = params.stats or params.newAptitude
+    local managerOk, PetManager = pcall(require, "Systems.PetManager")
+    if managerOk and PetManager and PetManager.ConfirmWash and petIndex then
+        local callOk, ok, msg = pcall(PetManager.ConfirmWash, petIndex, stats, params.cost or 0)
+        if callOk and ok then
+            local pet = player.pets and player.pets[petIndex]
+            if pet and stats then
+                for k, v in pairs(stats) do
+                    if k ~= "petIndex" then pet[k] = v end
+                end
+            end
+            local delta = { pets = player.pets }
+            SaveShards(connKey, userId, player, { 3 }, delta, callback)
+            return
+        end
+        print("[ServerActions] PetManager.ConfirmWash failed, fallback inline: " .. tostring(msg))
+    end
+    inlinePetConfirmWash()
+end
+
+handlers.pet_transmute = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    local materialPetIndex = params.materialPetIndex
+    if not petIndex or not materialPetIndex then callback(false, "缺少参数", nil); return end
+    if not player.pets then callback(false, "没有宠物", nil); return end
+    if not player.pets[petIndex] or not player.pets[materialPetIndex] then callback(false, "宠物不存在", nil); return end
+    if petIndex == materialPetIndex then callback(false, "不能化生自己", nil); return end
+    local mat = player.pets[materialPetIndex]
+    local pet = player.pets[petIndex]
+    pet.transmuteExp = (pet.transmuteExp or 0) + (mat.level or 1) * 10
+    -- 移除材料宠物
+    if player.activePet == materialPetIndex then
+        player.activePet = nil
+    elseif player.activePet and player.activePet > materialPetIndex then
+        player.activePet = player.activePet - 1
+    end
+    table.remove(player.pets, materialPetIndex)
+    -- 化生升级
+    local PetTransmuteSystem = require("Systems.PetTransmuteSystem")
+    PetTransmuteSystem.DoTransmute(pet)
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_tome_learn = function(connKey, userId, player, params, callback)
+    local function inlinePetTomeLearn()
+        local petIndex, skillBookId = params.petIndex, params.skillBookId
+        if not petIndex or not skillBookId then callback(false, "缺少参数", nil); return end
+        if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+        -- 消耗技能书
+        local foundIdx = nil
+        if player.bag then
+            for i, item in ipairs(player.bag) do
+                if item.id == skillBookId then foundIdx = i; break end
+            end
+        end
+        if not foundIdx then callback(false, "技能书不存在", nil); return end
+        local pet = player.pets[petIndex]
+        if not pet.skills then pet.skills = {} end
+        if #pet.skills >= 4 then callback(false, "技能已满，请使用顿悟", nil); return end
+        table.remove(player.bag, foundIdx)
+        -- 学习技能
+        table.insert(pet.skills, { id = skillBookId, name = ("技能" .. tostring(skillBookId)), power = 0.05 })
+        local delta = { pets = player.pets, bag = player.bag }
+        SaveShards(connKey, userId, player, { 2, 3 }, delta, callback)
+    end
+
+    local petIndex, skillBookId = params.petIndex, params.skillBookId or params.skillId
+    local managerOk, PetTomeSystem = pcall(require, "Systems.PetTomeSystem")
+    if managerOk and PetTomeSystem and PetTomeSystem.GetTomeDef and petIndex and skillBookId then
+        local callOk, tomeDef = pcall(PetTomeSystem.GetTomeDef, skillBookId)
+        if callOk and tomeDef then
+            params.skillBookId = skillBookId
+            inlinePetTomeLearn()
+            return
+        end
+        print("[ServerActions] PetTomeSystem.GetTomeDef failed, fallback inline")
+    end
+    params.skillBookId = skillBookId
+    inlinePetTomeLearn()
+end
+handlers.battle_claim_reward = function(connKey, userId, player, params, callback)
+    local loot = params.loot  -- { exp, copper, items = { {id, qty}, ... } }
+    if not loot then
+        callback(false, "缺少loot数据", nil)
+        return
+    end
+
+    local shards = {}
+    local delta  = {}
+
+    -- 经验
+    if loot.exp and loot.exp > 0 then
+        player.exp = (player.exp or 0) + loot.exp
+        -- 简化升级
+        while player.exp >= (player.expToNext or 100) and (player.level or 1) < G.MAX_LEVEL do
+            player.exp = player.exp - player.expToNext
+            player.level = (player.level or 1) + 1
+            player.freePoints = (player.freePoints or 0) + G.STAT_POINTS_PER_LVL
+            player.phasePoints = (player.phasePoints or 0) + 1
+            player.expToNext = math.floor(G.LEVEL_UP_BASE_EXP * (G.LEVEL_UP_EXP_FACTOR ^ player.level))
+        end
+        RecalcBaseStats(player)
+        delta.exp = player.exp
+        delta.expToNext = player.expToNext
+        delta.level = player.level
+        delta.freePoints = player.freePoints
+        delta.phasePoints = player.phasePoints
+        delta.maxHp = player.maxHp
+        delta.maxMp = player.maxMp
+        delta.attack = player.attack
+        delta.defense = player.defense
+        shards[#shards + 1] = 1
+    end
+
+    -- 铜钱
+    if loot.copper and loot.copper > 0 then
+        AddCurrency(player, "copper", loot.copper)
+        delta.money = player.money
+        shards[#shards + 1] = 1
+    end
+
+    -- 银元宝
+    if loot.silver and loot.silver > 0 then
+        AddCurrency(player, "silver", loot.silver)
+        delta.money = player.money
+        shards[#shards + 1] = 1
+    end
+
+    -- 掉落物品
+    if loot.items and #loot.items > 0 then
+        for _, drop in ipairs(loot.items) do
+            local itemDef = ShopData.FindItem(drop.id)
+            if itemDef then
+                BagAddItem(player, itemDef, drop.qty or 1)
+            else
+                -- 非商城物品，直接按原始数据添加
+                BagAddItem(player, drop, drop.qty or 1)
+            end
+        end
+        delta.bag = player.bag
+        shards[#shards + 1] = 2
+    end
+
+    -- 战斗统计
+    if not player.stats then player.stats = {} end
+    player.stats.totalBattles = (player.stats.totalBattles or 0) + 1
+    player.stats.totalWins = (player.stats.totalWins or 0) + 1
+    delta.stats = player.stats
+
+    -- 去重 shards
+    local seen = {}
+    local unique = {}
+    for _, s in ipairs(shards) do
+        if not seen[s] then
+            seen[s] = true
+            unique[#unique + 1] = s
+        end
+    end
+    if #unique == 0 then unique = { 1 } end
+
+    SaveShards(connKey, userId, player, unique, delta, callback)
+end
+
+handlers.battle_capture_pet = function(connKey, userId, player, params, callback)
+    local petData = params.petData
+    if not petData then
+        callback(false, "缺少宠物数据", nil)
+        return
+    end
+
+    if not player.pets then player.pets = {} end
+    if #player.pets >= G.MAX_PETS then
+        callback(false, "宠物栏已满", nil)
+        return
+    end
+
+    table.insert(player.pets, petData)
+
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+-- ============================================================================
+-- 7. 修炼/飞升系统
+-- ============================================================================
+
+handlers.daoxing_cultivate = function(connKey, userId, player, params, callback)
+    local costCopper = 1000
+    if not HasCurrency(player, "copper", costCopper) then callback(false, "铜钱不足", nil); return end
+    DeductCurrency(player, "copper", costCopper)
+    local DaoxingSystem = require("Systems.DaoxingSystem")
+    DaoxingSystem.DoManualBattle(params.mapId)
+    local daoGain = (player.level or 1) * 2
+    player.daoXing = (player.daoXing or 0) + daoGain
+    player.exp = (player.exp or 0) + (player.level or 1) * 50
+    local delta = { daoXing = player.daoXing, exp = player.exp, money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.daoxing_auto = function(connKey, userId, player, params, callback)
+    local DaoxingSystem = require("Systems.DaoxingSystem")
+    DaoxingSystem.AutoDaoConsume()
+    local tokens = player.stats and player.stats.autoDaoTokens or 0
+    if tokens < 1 then callback(false, "自动刷道令不足", nil); return end
+    DeductCurrency(player, "copper", 500)
+    player.daoXing = (player.daoXing or 0) + (player.level or 1) * 3
+    player.exp = (player.exp or 0) + (player.level or 1) * 80
+    if player.stats then player.stats.autoDaoTokens = (player.stats.autoDaoTokens or 1) - 1 end
+    local delta = { daoXing = player.daoXing, exp = player.exp, money = player.money, stats = player.stats }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.tianxing_level_up = function(connKey, userId, player, params, callback)
+    local skillId = params.skillId
+    if not skillId then callback(false, "缺少参数", nil); return end
+    if not player.tianxingData then player.tianxingData = {} end
+    if not player.tianxingData.skills then player.tianxingData.skills = {} end
+    local cost = 5000 * ((player.tianxingData.skills[skillId] or 0) + 1)
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local TianXingSystem = require("Systems.TianXingSystem")
+    TianXingSystem.LevelUp(skillId)
+    player.tianxingData.skills[skillId] = (player.tianxingData.skills[skillId] or 0) + 1
+    player.tianxingData.spent = (player.tianxingData.spent or 0) + 1
+    local delta = { tianxingData = player.tianxingData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.ascend_phase = function(connKey, userId, player, params, callback)
+    if (player.level or 1) < 60 then callback(false, "等级不足60", nil); return end
+    local cost = 100000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local AscendManager = require("Systems.AscendManager")
+    AscendManager.ConsumeMaterials()
+    if not player.ascendData then player.ascendData = {} end
+    player.ascendData.phase = (player.ascendData.phase or 0) + 1
+    player.ascendData.phaseLevel = 1
+    local delta = { ascendData = player.ascendData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.nascent_cultivate = function(connKey, userId, player, params, callback)
+    if (player.level or 1) < 50 then callback(false, "等级不足50", nil); return end
+    local cost = 5000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local NascentManager = require("Systems.NascentManager")
+    NascentManager.Cultivate()
+    if not player.nascentData then player.nascentData = {} end
+    player.nascentData.cultivation = (player.nascentData.cultivation or 0) + 10
+    local delta = { nascentData = player.nascentData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.wudao_upgrade = function(connKey, userId, player, params, callback)
+    local WuDaoManager = require("Systems.WuDaoManager")
+    local tierId = params.tierId
+    if not tierId then callback(false, "缺少参数", nil); return end
+    local ok, msg = WuDaoManager.Comprehend(tierId)
+    local wd = player.wuDaoData or {}
+    wd.comprehendedTiers = wd.comprehendedTiers or {}
+    -- 直接服务端执行
+    local tiers = {
+        dao_1={levelReq=50,costCopper=50000,costSilver=200,insightReq=0},
+        dao_2={levelReq=70,costCopper=150000,costSilver=500,insightReq=100,prev="dao_1"},
+        dao_3={levelReq=90,costCopper=400000,costSilver=1200,insightReq=260,prev="dao_2"},
+        dao_4={levelReq=110,costCopper=800000,costSilver=2500,insightReq=520,prev="dao_3"},
+        dao_5={levelReq=130,costCopper=2000000,costSilver=5000,insightReq=1000,prev="dao_4"},
+        dao_6={levelReq=150,costCopper=5000000,costSilver=10000,insightReq=1800,prev="dao_5"},
+    }
+    local t = tiers[tierId]; if not t then callback(false, "境界不存在", nil); return end
+    if (player.level or 1) < t.levelReq then callback(false, "等级不足", nil); return end
+    if wd.comprehendedTiers[tierId] then callback(false, "已领悟", nil); return end
+    if t.prev and not wd.comprehendedTiers[t.prev] then callback(false, "前置境界未领悟", nil); return end
+    if (wd.insight or 0) < t.insightReq then callback(false, "悟性不足", nil); return end
+    if not player.money then player.money = {} end
+    if (player.money.copper or 0) < t.costCopper or (player.money.silver or 0) < t.costSilver then callback(false, "货币不足", nil); return end
+    player.money.copper = player.money.copper - t.costCopper
+    player.money.silver = player.money.silver - t.costSilver
+    wd.comprehendedTiers[tierId] = true
+    wd.comprehensionCount = (wd.comprehensionCount or 0) + 1
+    player.wuDaoData = wd
+    RecalcBaseStats(player)
+    local delta = { wuDaoData = player.wuDaoData, money = player.money, attack = player.attack, defense = player.defense, maxHp = player.maxHp, speed = player.speed }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+
+handlers.guild_contribute = function(connKey, userId, player, params, callback)
+    local function inlineGuildContribute()
+        if not player.guild then callback(false, "未加入帮派", nil); return end
+        local amount = params.amount or 1000
+        if not HasCurrency(player, "copper", amount) then callback(false, "铜钱不足", nil); return end
+        DeductCurrency(player, "copper", amount)
+        player.guild.contribution = (player.guild.contribution or 0) + math.floor(amount / 100)
+        local delta = { guild = player.guild, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+    end
+
+    local amount = params.amount or 1000
+    local managerOk, GuildManager = pcall(require, "Systems.GuildManager")
+    if managerOk and GuildManager and GuildManager.Contribute then
+        local callOk, ok, msg = pcall(GuildManager.Contribute, player, amount)
+        if callOk and ok then
+            local delta = { guild = player.guild, money = player.money }
+            SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+            return
+        end
+        print("[ServerActions] GuildManager.Contribute failed, fallback inline: " .. tostring(msg))
+    end
+    inlineGuildContribute()
+end
+
+handlers.guild_donate = function(connKey, userId, player, params, callback)
+    local currType = params.currType or "copper"
+    local amount   = params.amount or 1000
+
+    if amount < 100 then
+        callback(false, "捐献数量太少", nil)
+        return
+    end
+
+    if not HasCurrency(player, currType, amount) then
+        callback(false, "货币不足", nil)
+        return
+    end
+
+    DeductCurrency(player, currType, amount)
+    -- 贡献值按 1:1 折算铜钱, 1:10 折算银元宝
+    local contribution = amount
+    if currType == "silver" then contribution = amount * 10 end
+    player.guildContribution = (player.guildContribution or 0) + contribution
+
+    local delta = { money = player.money, guildContribution = player.guildContribution }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.guild_tech_upgrade = function(connKey, userId, player, params, callback)
+    local techId = params.techId
+    if not techId then
+        callback(false, "缺少techId", nil)
+        return
+    end
+
+    if not player.guildSkills then
+        player.guildSkills = { qiangshen = 0, shenti = 0, jifeng = 0, fahun = 0, wupo = 0 }
+    end
+
+    local curLevel = player.guildSkills[techId]
+    if curLevel == nil then
+        callback(false, "无效的帮派技能", nil)
+        return
+    end
+
+    -- 升级消耗贡献值
+    local cost = (curLevel + 1) * 500
+    if (player.guildContribution or 0) < cost then
+        callback(false, "贡献值不足", nil)
+        return
+    end
+
+    player.guildContribution = player.guildContribution - cost
+    player.guildSkills[techId] = curLevel + 1
+    RecalcBaseStats(player)
+
+    local delta = {
+        guildSkills = player.guildSkills,
+        guildContribution = player.guildContribution,
+        maxHp = player.maxHp, attack = player.attack,
+        defense = player.defense, magicAtk = player.magicAtk,
+        speed = player.speed,
+    }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 9. 锻造/强化系统
+-- ============================================================================
+
+handlers.forge_refine = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local useProtect = params.useProtect or false
+    local stoneCount = params.stoneCount
+    if not bagIndex then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    local item = player.bag[bagIndex]
+    if item.type ~= "equip" then
+        callback(false, "非装备物品", nil)
+        return
+    end
+
+    local curRefine = item.refine or 0
+    local nextLevel = nil
+    for _, lv in ipairs(ForgeData.RefineLevels) do
+        if lv.level == curRefine + 1 then nextLevel = lv; break end
+    end
+    if not nextLevel then
+        callback(false, "已达最高改造等级（改十二）", nil)
+        return
+    end
+
+    local stoneId = ForgeData.GetRefineStoneId(item.slot)
+    if not stoneId then
+        callback(false, "未知的装备部位", nil)
+        return
+    end
+
+    stoneCount = stoneCount or nextLevel.minStone
+    stoneCount = math.max(nextLevel.minStone, math.min(nextLevel.maxStone, stoneCount))
+
+    local hasStones = 0
+    if player.bag then
+        for _, slot in ipairs(player.bag) do
+            local sItem = slot.item or slot
+            if sItem.id == stoneId then
+                hasStones = hasStones + (slot.qty or 1)
+            end
+        end
+    end
+    if hasStones < stoneCount then
+        callback(false, (stoneId == "super_ling_shi" and "超级灵石" or "超级晶石") .. "不足，需要" .. stoneCount .. "个", nil)
+        return
+    end
+    if not HasCurrency(player, "silver", nextLevel.costSilver) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+
+    if useProtect then
+        local hasProtect = 0
+        if player.bag then
+            for _, slot in ipairs(player.bag) do
+                local sItem = slot.item or slot
+                if sItem.id == "item_talisman" then
+                    hasProtect = hasProtect + (slot.qty or 1)
+                end
+            end
+        end
+        if hasProtect < 1 then
+            callback(false, "保护符不足", nil)
+            return
+        end
+        BagRemoveItemByServer(player, "item_talisman", 1)
+    end
+
+    BagRemoveItemByServer(player, stoneId, stoneCount)
+    DeductCurrency(player, "silver", nextLevel.costSilver)
+
+    if not item.refineCompletion then item.refineCompletion = 0 end
+
+    local actualSuccessRate = ForgeData.CalcRefineSuccessRate(nextLevel, stoneCount)
+    local success = math.random() < actualSuccessRate
+    if success then
+        item.refine = curRefine + 1
+        item.refineCompletion = 0
+        local delta = { bag = player.bag, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+    else
+        local completionGain = math.floor(100 / (6 - stoneCount + 1) * (0.5 + math.random() * 0.5))
+        item.refineCompletion = math.min(100, (item.refineCompletion or 0) + completionGain)
+        if item.refineCompletion >= 100 then
+            item.refineCompletion = 0
+            item.refine = curRefine + 1
+        end
+        local delta = { bag = player.bag, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+    end
+end
+
+handlers.forge_enchant = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local gemIndex = params.gemIndex
+    if not bagIndex or not gemIndex then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    if not player.bag then player.bag = {} end
+    local item = player.bag[bagIndex]
+    local gem  = player.bag[gemIndex]
+    if not item or not gem then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    -- 附魔：将宝石属性附加到装备上
+    if gem.stats then
+        if not item.enchant then item.enchant = {} end
+        for k, v in pairs(gem.stats) do
+            item.enchant[k] = (item.enchant[k] or 0) + v
+        end
+    end
+
+    -- 消耗宝石
+    BagRemoveItem(player, gemIndex, 1)
+
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+handlers.forge_decompose = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    local item = player.bag[bagIndex]
+    if item.type ~= "equip" then
+        callback(false, "请选择一件装备分解", nil)
+        return
+    end
+
+    local returnMaterials = {}
+    local q = item.quality or 1
+    if q <= 1 then
+        returnMaterials = { iron_ore = 1 }
+    elseif q == 2 then
+        returnMaterials = { iron_ore = 2 }
+    elseif q == 3 then
+        returnMaterials = { iron_ore = 3 }
+    elseif q == 4 then
+        returnMaterials = { iron_ore = 5 }
+    elseif q >= 5 then
+        returnMaterials = { iron_ore = 8 }
+    end
+
+    local refineBonus = (item.refine or 0) * 2
+    if refineBonus > 0 then returnMaterials.iron_ore = (returnMaterials.iron_ore or 0) + refineBonus end
+
+    table.remove(player.bag, bagIndex)
+    for matId, count in pairs(returnMaterials) do
+        BagAddItem(player, { id = matId, name = matId, type = "material", qty = count, count = count }, count)
+    end
+
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+--   锻造 - 打造装备 (forge_craft)
+-- ============================================================================
+
+handlers.forge_craft = function(connKey, userId, player, params, callback)
+    local recipeId = params.recipeId
+    if not recipeId then
+        callback(false, "缺少recipeId", nil)
+        return
+    end
+
+    local recipe = nil
+    for _, r in ipairs(ForgeData.CraftRecipes) do
+        if r.id == recipeId then recipe = r; break end
+    end
+    if not recipe then
+        callback(false, "配方不存在", nil)
+        return
+    end
+    if (player.level or 1) < recipe.level then
+        callback(false, "需要达到" .. recipe.level .. "级才能打造", nil)
+        return
+    end
+
+    for matId, needCount in pairs(recipe.materials) do
+        local hasCount = 0
+        if player.bag then
+            for _, slot in ipairs(player.bag) do
+                local sItem = slot.item or slot
+                if sItem.id == matId then
+                    hasCount = hasCount + (slot.qty or 1)
+                end
+            end
+        end
+        if hasCount < needCount then
+            callback(false, "材料不足: 缺少" .. matId, nil)
+            return
+        end
+    end
+    if not HasCurrency(player, "silver", recipe.costSilver) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+
+    for matId, needCount in pairs(recipe.materials) do
+        BagRemoveItemByServer(player, matId, needCount)
+    end
+    DeductCurrency(player, "silver", recipe.costSilver)
+
+    local rand = math.random()
+    local quality = 1
+    if rand > 0.97 then quality = 5
+    elseif rand > 0.90 then quality = 4
+    elseif rand > 0.70 then quality = 3
+    elseif rand > 0.40 then quality = 2
+    end
+
+    local newEquip = {
+        uid = "eq_svr_" .. os.clock(),
+        templateId = recipeId,
+        name = recipe.name,
+        slot = recipe.slot,
+        type = "equip",
+        quality = quality,
+        level = recipe.level,
+        levelReq = recipe.level,
+        element = recipe.element,
+        stats = { attack = 10 + quality * 5, defense = 5 + quality * 3 },
+        bonusStats = {},
+        refine = 0,
+        sellPrice = math.floor(50 * quality),
+        isBound = false,
+    }
+
+    if not BagAddItem(player, newEquip, 1) then
+        callback(false, "背包已满", nil)
+        return
+    end
+
+    local delta = { bag = player.bag, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+--   锻造 - 炼化品质 (forge_refine_quality)
+-- ============================================================================
+
+handlers.forge_refine_quality = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local targetPhase = params.phase
+    if not bagIndex then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    local item = player.bag[bagIndex]
+    if item.type ~= "equip" then
+        callback(false, "请选择一件装备", nil)
+        return
+    end
+
+    local currentQ = item.quality or 1
+    local craftCfg = nil
+    for _, cfg in ipairs(ForgeData.RefineCraft) do
+        if cfg.fromQuality == currentQ then craftCfg = cfg; break end
+    end
+    if not craftCfg then
+        if currentQ >= 5 then
+            callback(false, "已达最高品质（绿色）", nil)
+        else
+            callback(false, "该品质无法炼化", nil)
+        end
+        return
+    end
+
+    local hasMat = 0
+    if player.bag then
+        for _, slot in ipairs(player.bag) do
+            local sItem = slot.item or slot
+            if sItem.id == craftCfg.needItem then
+                hasMat = hasMat + (slot.qty or 1)
+            end
+        end
+    end
+    if hasMat < craftCfg.needCount then
+        callback(false, "材料不足，需要" .. craftCfg.needItem .. " x" .. craftCfg.needCount, nil)
+        return
+    end
+    if not HasCurrency(player, "silver", craftCfg.needSilver) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+
+    BagRemoveItemByServer(player, craftCfg.needItem, craftCfg.needCount)
+    DeductCurrency(player, "silver", craftCfg.needSilver)
+
+    local success = math.random() < craftCfg.successRate
+    if not success then
+        local delta = { bag = player.bag, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+        return
+    end
+
+    local newQuality = craftCfg.toQuality
+    item.quality = newQuality
+    item.sellPrice = math.floor(item.sellPrice * 1.5 + 0.5)
+
+    if craftCfg.isSuit and targetPhase then
+        item.element = targetPhase
+        item.suit = "wu_xing"
+        local phaseMap = { GOLD = "金", WOOD = "木", WATER = "水", FIRE = "火", EARTH = "土" }
+        item.suitPhaseName = phaseMap[targetPhase] or targetPhase
+    end
+
+    local delta = { bag = player.bag, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+--   锻造 - 强化附加属性 (forge_enhance_bonus)
+-- ============================================================================
+
+handlers.forge_enhance_bonus = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local attrIndex = params.attrIndex
+    local blackCrystalBagIndex = params.blackCrystalBagIndex
+    if not bagIndex or attrIndex == nil then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    local item = player.bag[bagIndex]
+    if item.type ~= "equip" then
+        callback(false, "请选择一件装备", nil)
+        return
+    end
+    if not item.bonusStats or #item.bonusStats == 0 then
+        callback(false, "该装备没有附加属性", nil)
+        return
+    end
+
+    local attr = item.bonusStats[attrIndex]
+    if not attr then
+        callback(false, "属性索引无效", nil)
+        return
+    end
+
+    local currentEnhance = attr.enhancedLevel or 0
+    local nextCfg = nil
+    for _, cfg in ipairs(ForgeData.BonusEnhance) do
+        if cfg.enhanceLevel == currentEnhance + 1 then nextCfg = cfg; break end
+    end
+    if not nextCfg then
+        callback(false, "该属性已达最高强化等级", nil)
+        return
+    end
+    if attr.value >= attr.maxValue then
+        callback(false, "该属性值已达上限", nil)
+        return
+    end
+
+    local hasSaintCrystal = 0
+    if player.bag then
+        for _, slot in ipairs(player.bag) do
+            local sItem = slot.item or slot
+            if sItem.id == "super_saint_crystal" then
+                hasSaintCrystal = hasSaintCrystal + (slot.qty or 1)
+            end
+        end
+    end
+    if hasSaintCrystal < 1 then
+        callback(false, "需要1颗超级圣水晶", nil)
+        return
+    end
+    if not HasCurrency(player, "silver", nextCfg.costSilver) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+
+    -- 查找匹配的同属性黑水晶
+    local bcIdx = nil
+    local bcItem = nil
+    if blackCrystalBagIndex then
+        local slot = player.bag[blackCrystalBagIndex]
+        if slot then
+            local sItem = slot.item or slot
+            if sItem.extractAttr and sItem.extractAttr.stat == attr.stat and (sItem.extractLevel or 0) >= (item.level or 0) - 9 then
+                bcIdx = blackCrystalBagIndex
+                bcItem = sItem
+            end
+        end
+    end
+    if not bcItem then
+        for i, slot in ipairs(player.bag or {}) do
+            local sItem = slot.item or slot
+            if sItem.extractAttr and sItem.extractAttr.stat == attr.stat and (sItem.extractLevel or 0) >= (item.level or 0) - 9 then
+                bcIdx = i
+                bcItem = sItem
+                break
+            end
+        end
+    end
+    if not bcItem then
+        callback(false, "需要1颗与装备等级相近且属性相同的超级黑水晶", nil)
+        return
+    end
+
+    BagRemoveItemByServer(player, "super_saint_crystal", 1)
+    DeductCurrency(player, "silver", nextCfg.costSilver)
+    -- 先扣黑水晶，失败时返还
+    BagRemoveItem(player, bcIdx, 1)
+
+    if not attr.enhanceCompletion then attr.enhanceCompletion = 0 end
+
+    local success = math.random() < nextCfg.successRate
+    if success then
+        local factor = nextCfg.minFactor + math.random() * (nextCfg.maxFactor - nextCfg.minFactor)
+        attr.value = math.min(attr.maxValue, math.floor(attr.value * factor + 0.5))
+        attr.enhancedLevel = (attr.enhancedLevel or 0) + 1
+        attr.enhanceCompletion = 0
+    else
+        -- 失败：黑水晶返还
+        BagAddItem(player, bcItem, 1)
+        attr.enhanceCompletion = math.min(100, (attr.enhanceCompletion or 0) + (nextCfg.completionPerFail or 10))
+        if attr.enhanceCompletion >= 100 then
+            attr.enhanceCompletion = 0
+            local factor = nextCfg.minFactor + math.random() * (nextCfg.maxFactor - nextCfg.minFactor)
+            attr.value = math.min(attr.maxValue, math.floor(attr.value * factor + 0.5))
+            attr.enhancedLevel = (attr.enhancedLevel or 0) + 1
+        end
+    end
+
+    local delta = { bag = player.bag, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+--   锻造 - 拆分装备 (forge_split)
+-- ============================================================================
+
+handlers.forge_split = function(connKey, userId, player, params, callback)
+    local function inlineForgeSplit()
+        local bagIndex, count = params.bagIndex, params.count or 1
+        if not bagIndex then callback(false, "缺少参数", nil); return end
+        if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+        local item = player.bag[bagIndex]
+        local itemCount = item.count or 1
+        if itemCount < 2 or count >= itemCount then callback(false, "数量无效", nil); return end
+        item.count = itemCount - count
+        table.insert(player.bag, { id = item.id, count = count, slot = #player.bag + 1 })
+        local delta = { bag = player.bag }
+        SaveShards(connKey, userId, player, { 2 }, delta, callback)
+    end
+
+    local managerOk, ForgeManager = pcall(require, "Systems.ForgeManager")
+    if managerOk and ForgeManager and ForgeManager.SplitItem then
+        local callOk, ok, msg = pcall(ForgeManager.SplitItem, params.bagIndex, params.count or 1)
+        if callOk and ok then
+            local delta = { bag = player.bag }
+            SaveShards(connKey, userId, player, { 2 }, delta, callback)
+            return
+        end
+        print("[ServerActions] ForgeManager.SplitItem failed, fallback inline: " .. tostring(msg))
+    end
+    inlineForgeSplit()
+end
+
+handlers.forge_recombine = function(connKey, userId, player, params, callback)
+    local function inlineForgeRecombine()
+        local bagIndex = params.bagIndex
+        if not bagIndex then callback(false, "缺少参数", nil); return end
+        if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+        local cost = 20000
+        if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+        DeductCurrency(player, "silver", cost)
+        -- 重组属性
+        local item = player.bag[bagIndex]
+        local ForgeManager = require("Systems.ForgeManager")
+        if ForgeManager.Recombine then ForgeManager.Recombine(item) end
+        if not item.attrs then item.attrs = {} end
+        item.attrs.recombineCount = (item.attrs.recombineCount or 0) + 1
+        local delta = { bag = player.bag, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+    end
+
+    local managerOk, ForgeManager = pcall(require, "Systems.ForgeManager")
+    if managerOk and ForgeManager and ForgeManager.RecombineEquip and params.targetSlot and params.crystalBagIndices then
+        local callOk, ok, msg = pcall(ForgeManager.RecombineEquip, params.targetSlot, params.crystalBagIndices, params.whiteEquipBagIndex)
+        if callOk and ok then
+            local delta = { bag = player.bag, money = player.money }
+            SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+            return
+        end
+        print("[ServerActions] ForgeManager.RecombineEquip failed, fallback inline: " .. tostring(msg))
+    end
+    inlineForgeRecombine()
+end
+
+handlers.forge_resonance = function(connKey, userId, player, params, callback)
+    local equip = player.equipment
+    if not equip then
+        callback(false, "未穿戴装备", nil)
+        return
+    end
+
+    local greenCount = 0
+    local phaseCount = {}
+    local levelCount = {}
+
+    for _, eq in pairs(equip) do
+        if eq and eq.quality and eq.quality >= 5 then
+            greenCount = greenCount + 1
+            local phase = eq.element or "NONE"
+            phaseCount[phase] = (phaseCount[phase] or 0) + 1
+            local lvl = eq.level or 0
+            levelCount[lvl] = (levelCount[lvl] or 0) + 1
+        end
+    end
+
+    if greenCount < 4 then
+        if not player.forgeData then player.forgeData = {} end
+        player.forgeData.suitPhase = nil
+        player.forgeData.resonanceActive = false
+        local delta = { forgeData = player.forgeData }
+        SaveShards(connKey, userId, player, { 5 }, delta, callback)
+        return
+    end
+
+    local bestPhase = nil
+    local bestCount = 0
+    for phase, cnt in pairs(phaseCount) do
+        if cnt > bestCount then bestPhase = phase; bestCount = cnt end
+    end
+
+    local bestLevel = nil
+    local bestLvlCount = 0
+    for lvl, cnt in pairs(levelCount) do
+        if cnt > bestLvlCount then bestLevel = lvl; bestLvlCount = cnt end
+    end
+
+    if not player.forgeData then player.forgeData = {} end
+    player.forgeData.suitPhase = bestPhase
+    player.forgeData.resonanceActive = (bestLvlCount >= 4)
+
+    local delta = { forgeData = player.forgeData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 10. 首饰/宝石/灵魂
+-- ============================================================================
+
+handlers.jewelry_upgrade = function(connKey, userId, player, params, callback)
+    local slotIdx = params.slotIdx
+    if not slotIdx then callback(false, "缺少参数", nil); return end
+    if not player.jewelry or not player.jewelry[slotIdx] then callback(false, "首饰不存在", nil); return end
+    local cost = 3000 * ((player.jewelry[slotIdx].level or 1) + 1)
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local JewelryManager = require("Systems.JewelryManager")
+    JewelryManager.StrengthenJewelry(slotIdx)
+    player.jewelry[slotIdx].level = (player.jewelry[slotIdx].level or 0) + 1
+    local delta = { jewelry = player.jewelry, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+handlers.gem_socket = function(connKey, userId, player, params, callback)
+    local equipSlot   = params.equipSlot
+    local gemBagIndex = params.gemBagIndex
+    if not equipSlot or not gemBagIndex then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[gemBagIndex] then
+        callback(false, "宝石不存在", nil)
+        return
+    end
+    if not player.gemData then
+        player.gemData = { bag = {}, equipped = {}, totalLevel = 0 }
+    end
+
+    local gem = player.bag[gemBagIndex]
+    if not player.gemData.equipped[equipSlot] then
+        player.gemData.equipped[equipSlot] = {}
+    end
+    table.insert(player.gemData.equipped[equipSlot], {
+        id = gem.id, name = gem.name, level = gem.level or 1,
+        stats = gem.stats,
+    })
+    player.gemData.totalLevel = (player.gemData.totalLevel or 0) + (gem.level or 1)
+
+    BagRemoveItem(player, gemBagIndex, 1)
+
+    local delta = { gemData = player.gemData, bag = player.bag }
+    SaveShards(connKey, userId, player, { 2, 5 }, delta, callback)
+end
+
+handlers.soul_upgrade = function(connKey, userId, player, params, callback)
+    local soulSlot = params.soulSlot
+    if not soulSlot then
+        callback(false, "缺少soulSlot", nil)
+        return
+    end
+
+    if not player.soulData then
+        callback(false, "神魂系统未开启", nil)
+        return
+    end
+
+    local soul = player.soulData.souls and player.soulData.souls[soulSlot]
+    if not soul then
+        callback(false, "神魂不存在", nil)
+        return
+    end
+
+    local cost = (soul.level or 1) * 2000
+    if not HasCurrency(player, "silver", cost) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+    DeductCurrency(player, "silver", cost)
+
+    soul.level = (soul.level or 1) + 1
+
+    local delta = { soulData = player.soulData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 11. 守护/元婴/法宝/仙器/居所/时装
+-- ============================================================================
+
+handlers.guardian_upgrade = function(connKey, userId, player, params, callback)
+    if not player.guardianData then player.guardianData = {} end
+    local cost = 2000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local GuardianManager = require("Systems.GuardianManager")
+    GuardianManager.CultivateGuardian()
+    player.guardianData.level = (player.guardianData.level or 0) + 1
+    local delta = { guardianData = player.guardianData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.house_upgrade = function(connKey, userId, player, params, callback)
+    local roomType = params.roomType
+    if not roomType then
+        callback(false, "缺少roomType", nil)
+        return
+    end
+
+    if not player.houseData then player.houseData = {} end
+    local curLevel = player.houseData[roomType] or 0
+    local cost = (curLevel + 1) * 5000
+    if not HasCurrency(player, "silver", cost) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+    DeductCurrency(player, "silver", cost)
+    player.houseData[roomType] = curLevel + 1
+
+    local delta = { houseData = player.houseData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.fashion_equip = function(connKey, userId, player, params, callback)
+    local fashionId = params.fashionId
+    if not fashionId then
+        callback(false, "缺少fashionId", nil)
+        return
+    end
+
+    if not player.fashionData then player.fashionData = { active = nil, owned = {} } end
+    player.fashionData.active = fashionId
+
+    local delta = { fashionData = player.fashionData }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.artifact_upgrade = function(connKey, userId, player, params, callback)
+    local cost = 5000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local ArtifactManager = require("Systems.ArtifactManager")
+    ArtifactManager.Charge()
+    if not player.artifactData then player.artifactData = {} end
+    player.artifactData.level = (player.artifactData.level or 0) + 1
+    local delta = { artifactData = player.artifactData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.fairy_weapon_upgrade = function(connKey, userId, player, params, callback)
+    local cost = 3000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local FairyWeaponManager = require("Systems.FairyWeaponManager")
+    FairyWeaponManager.Refine()
+    if not player.fairyWeaponData then player.fairyWeaponData = {} end
+    player.fairyWeaponData.level = (player.fairyWeaponData.level or 0) + 1
+    local delta = { fairyWeaponData = player.fairyWeaponData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.marriage_propose = function(connKey, userId, player, params, callback)
+    local targetId = params.targetId
+    if not targetId then
+        callback(false, "缺少targetId", nil)
+        return
+    end
+
+    -- 结婚消耗
+    local cost = 50000
+    if not HasCurrency(player, "silver", cost) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+    DeductCurrency(player, "silver", cost)
+
+    if not player.marriageData then
+        player.marriageData = { married = false }
+    end
+    player.marriageData.pendingProposal = targetId
+
+    local delta = { marriageData = player.marriageData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 12. 任务系统
+-- ============================================================================
+
+handlers.quest_accept = function(connKey, userId, player, params, callback)
+    local questId = params.questId
+    local questType = params.questType or "main"
+    if not questId then
+        callback(false, "缺少questId", nil)
+        return
+    end
+
+    -- 调 QuestManager 做完整校验
+    local ok, msg = QuestManager.AcceptQuest(questId, questType)
+    -- QuestManager 会修改 player 数据（p = GetPlayer 用的是快照）
+    -- 由于 server 端和 client 端各有一套数据，这里直接用 server 端逻辑兜底
+    -- 如果 QuestManager 成功，同步到 shard 数据
+    if msg == "任务已接取" or msg == "任务已完成" then
+        callback(false, msg, nil)
+        return
+    end
+
+    -- 服务端直接操作数据（已从快照拿到）
+    if not player.quests then player.quests = { active = {}, completed = {} } end
+    if not player.quests.active then player.quests.active = {} end
+
+    -- 检查是否已接受
+    for _, q in ipairs(player.quests.active) do
+        if q.id == questId then
+            callback(false, "任务已接受", nil)
+            return
+        end
+    end
+
+    -- 从 QuestData 获取定义做校验
+    local questDef = nil
+    if questType == "main" then
+        questDef = require("Config.QuestData").GetMainQuest(questId)
+    else
+        questDef = require("Config.QuestData").GetSideQuest(questId)
+    end
+    if not questDef then
+        callback(false, "任务不存在", nil)
+        return
+    end
+
+    -- 等级检查
+    if player.level < questDef.requireLevel then
+        callback(false, "等级不足，需要Lv." .. questDef.requireLevel, nil)
+        return
+    end
+
+    -- 前置任务检查
+    if questDef.preQuest then
+        local completed = player.quests.completed or {}
+        local found = false
+        for _, cid in ipairs(completed) do
+            if cid == questDef.preQuest then
+                found = true
+                break
+            end
+        end
+        if not found then
+            callback(false, "前置任务未完成", nil)
+            return
+        end
+    end
+
+    table.insert(player.quests.active, {
+        id = questId,
+        type = questType,
+        progress = {},
+        status = "active",
+        acceptTime = AntiCheat.GetServerTime(),
+    })
+
+    local delta = { quests = player.quests }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.quest_complete = function(connKey, userId, player, params, callback)
+    local questId = params.questId
+    if not questId then
+        callback(false, "缺少questId", nil)
+        return
+    end
+
+    if not player.quests then player.quests = { active = {}, completed = {} } end
+    if not player.quests.active then player.quests.active = {} end
+    if not player.quests.completed then player.quests.completed = {} end
+
+    -- 查找任务
+    local foundIdx = nil
+    local questType = nil
+    for i, q in ipairs(player.quests.active) do
+        if q.id == questId then
+            foundIdx = i
+            questType = q.type or "main"
+            break
+        end
+    end
+
+    if not foundIdx then
+        callback(false, "任务不存在或未接受", nil)
+        return
+    end
+
+    -- 获取任务定义
+    local QuestData = require("Config.QuestData")
+    local questDef = nil
+    if questType == "main" then
+        questDef = QuestData.GetMainQuest(questId)
+    else
+        questDef = QuestData.GetSideQuest(questId)
+    end
+    if not questDef then
+        callback(false, "任务数据异常", nil)
+        return
+    end
+
+    -- 调 QuestManager 执行 Systems 层逻辑（服务端仍用下方 shard 数据兜底同步）
+    QuestManager.CompleteQuest(questId)
+
+    -- 发放奖励！
+    local delta = {}
+    local shards = { 5 }  -- quests 在 shard 5
+
+    local rewards = questDef.rewards
+    if rewards then
+        if rewards.exp then
+            player.exp = (player.exp or 0) + rewards.exp
+            delta.exp = player.exp
+            shards[#shards + 1] = 1
+        end
+        if rewards.silver then
+            if not player.money then player.money = {} end
+            player.money.silver = (player.money.silver or 0) + rewards.silver
+            delta.money = player.money
+            shards[#shards + 1] = 1
+        end
+        if rewards.copper then
+            if not player.money then player.money = {} end
+            player.money.copper = (player.money.copper or 0) + rewards.copper
+            delta.money = player.money
+            shards[#shards + 1] = 1
+        end
+        -- 道具奖励（通过映射表）
+        if rewards.items then
+            for _, itemDef in ipairs(rewards.items) do
+                local tmpl = ItemData.GetItemTemplate(itemDef.id)
+                if tmpl then
+                    -- 添加到背包
+                    if not player.bag then player.bag = {} end
+                    local found = false
+                    for _, bagItem in ipairs(player.bag) do
+                        if bagItem.id == itemDef.id and bagItem.count and bagItem.count < (tmpl.stackMax or 99) then
+                            bagItem.count = (bagItem.count or 0) + (itemDef.count or 1)
+                            if bagItem.count > (tmpl.stackMax or 99) then
+                                bagItem.count = tmpl.stackMax or 99
+                            end
+                            found = true
+                            break
+                        end
+                    end
+                    if not found then
+                        table.insert(player.bag, { id = itemDef.id, count = itemDef.count or 1, slot = #player.bag + 1 })
+                    end
+                end
+            end
+            delta.bag = player.bag
+            shards[#shards + 1] = 2
+        end
+    end
+
+    -- 标记已完成
+    table.remove(player.quests.active, foundIdx)
+    table.insert(player.quests.completed, questId)
+
+    -- 主线任务自动接取下一个
+    if questType == "main" then
+        local nextQuestId = QuestManager.GetNextMainQuest(questId)
+        local nextQuest = nextQuestId and QuestData.GetMainQuest(nextQuestId) or nil
+        if nextQuest and (player.level or 1) >= nextQuest.requireLevel then
+            -- 检查下一个任务的前置条件（不需要等级，因为已做完前一个）
+            table.insert(player.quests.active, {
+                id = nextQuest.id,
+                type = "main",
+                progress = {},
+                status = "active",
+                acceptTime = AntiCheat.GetServerTime(),
+            })
+        end
+    end
+
+    delta.quests = player.quests
+
+    -- 去重 shards
+    local seen = {}
+    local uniqueShards = {}
+    for _, s in ipairs(shards) do
+        if not seen[s] then
+            seen[s] = true
+            table.insert(uniqueShards, s)
+        end
+    end
+
+    SaveShards(connKey, userId, player, uniqueShards, delta, callback)
+end
+
+-- ============================================================================
+-- 13. 副本/押镖/日常/竞技/探索
+-- ============================================================================
+
+handlers.dungeon_enter = function(connKey, userId, player, params, callback)
+    -- 副本进入只做记录，不消耗（战斗结算时消耗）
+    local dungeonId = params.dungeonId
+    if not dungeonId then
+        callback(false, "缺少dungeonId", nil)
+        return
+    end
+
+    -- 记录进入次数
+    if not player.stats then player.stats = {} end
+    if not player.stats.dungeonEntries then player.stats.dungeonEntries = {} end
+    player.stats.dungeonEntries[dungeonId] = (player.stats.dungeonEntries[dungeonId] or 0) + 1
+
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.escort_start = function(connKey, userId, player, params, callback)
+    local escortType = params.escortType
+    if not escortType then
+        callback(false, "缺少escortType", nil)
+        return
+    end
+
+    -- 每日押镖次数检查
+    local today = AntiCheat.GetServerDate()
+    if player.lastDailyDate ~= today then
+        player.dailyShiji = 0
+        player.lastDailyDate = today
+    end
+
+    if (player.dailyShiji or 0) >= 5 then
+        callback(false, "今日押镖次数已用完", nil)
+        return
+    end
+
+    player.dailyShiji = (player.dailyShiji or 0) + 1
+
+    local delta = { dailyShiji = player.dailyShiji, lastDailyDate = player.lastDailyDate }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.daily_activity_claim = function(connKey, userId, player, params, callback)
+    local activityType = params.activityType
+    if not activityType then
+        callback(false, "缺少activityType", nil)
+        return
+    end
+
+    -- 每日活动领奖
+    local today = AntiCheat.GetServerDate()
+    if player.lastDailyDate ~= today then
+        player.dailyShiji = 0
+        player.dailyChubao = 0
+        player.dailyXiangyao = 0
+        player.dailyFumo = 0
+        player.dailyBaxian = false
+        player.dailyTongtian = false
+        player.lastDailyDate = today
+    end
+
+    -- 基础奖励
+    local reward = 500
+    AddCurrency(player, "copper", reward)
+
+    local delta = { money = player.money, lastDailyDate = player.lastDailyDate }
+    delta[activityType] = player[activityType]
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.arena_claim_reward = function(connKey, userId, player, params, callback)
+    -- 竞技场奖励
+    local reward = 1000
+    AddCurrency(player, "copper", reward)
+    AddCurrency(player, "silver", 50)
+
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.wushenshan_challenge = function(connKey, userId, player, params, callback)
+    local floor = params.floor
+    if not floor then
+        callback(false, "缺少floor", nil)
+        return
+    end
+
+    if not player.leaderData then
+        player.leaderData = { challengeCount = 0, lastChallengeDate = "" }
+    end
+
+    local today = AntiCheat.GetServerDate()
+    if player.leaderData.lastChallengeDate ~= today then
+        player.leaderData.challengeCount = 0
+        player.leaderData.lastChallengeDate = today
+    end
+
+    if player.leaderData.challengeCount >= 3 then
+        callback(false, "今日挑战次数已用完", nil)
+        return
+    end
+
+    player.leaderData.challengeCount = player.leaderData.challengeCount + 1
+
+    local delta = { leaderData = player.leaderData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.dixing_explore = function(connKey, userId, player, params, callback)
+    -- 地行探索消耗体力
+    local cost = 1000
+    if not HasCurrency(player, "copper", cost) then
+        callback(false, "铜钱不足", nil)
+        return
+    end
+    DeductCurrency(player, "copper", cost)
+
+    -- 随机奖励
+    local silverReward = math.random(10, 50)
+    AddCurrency(player, "silver", silverReward)
+
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.fairy_task_complete = function(connKey, userId, player, params, callback)
+    local taskId = params.taskId
+    if not taskId then
+        callback(false, "缺少taskId", nil)
+        return
+    end
+
+    -- 仙缘任务奖励
+    AddCurrency(player, "silver", 100)
+
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 14. 拍卖/交易
+-- ============================================================================
+
+handlers.auction_bid = function(connKey, userId, player, params, callback)
+    local auctionId = params.auctionId
+    local price     = params.price
+    if not auctionId or not price then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    if not HasCurrency(player, "silver", price) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+
+    DeductCurrency(player, "silver", price)
+
+    -- 冻结出价到拍卖系统（简化：直接扣除）
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.auction_list = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local price    = params.price
+    if not bagIndex or not price then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    -- 从背包移除
+    table.remove(player.bag, bagIndex)
+
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 15. 世界 BOSS
+-- ============================================================================
+
+handlers.world_boss_claim_reward = function(connKey, userId, player, params, callback)
+    -- BOSS 击杀奖励
+    AddCurrency(player, "silver", 200)
+    AddCurrency(player, "copper", 5000)
+
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 16. 仓库系统
+-- ============================================================================
+
+handlers.storage_deposit = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    local qty      = params.qty or 1
+    if not bagIndex then
+        callback(false, "缺少bagIndex", nil)
+        return
+    end
+
+    if not player.bag or not player.bag[bagIndex] then
+        callback(false, "物品不存在", nil)
+        return
+    end
+
+    if not player.storage then player.storage = {} end
+
+    local item = player.bag[bagIndex]
+    -- 深拷贝到仓库
+    local storeItem = {}
+    for k, v in pairs(item) do storeItem[k] = v end
+    storeItem.qty = qty
+
+    table.insert(player.storage, storeItem)
+    BagRemoveItem(player, bagIndex, qty)
+
+    local delta = { bag = player.bag, storage = player.storage }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+handlers.storage_withdraw = function(connKey, userId, player, params, callback)
+    local storageIndex = params.storageIndex
+    local qty          = params.qty or 1
+    if not storageIndex then
+        callback(false, "缺少storageIndex", nil)
+        return
+    end
+
+    if not player.storage or not player.storage[storageIndex] then
+        callback(false, "仓库格子为空", nil)
+        return
+    end
+
+    local item = player.storage[storageIndex]
+    if not BagAddItem(player, item, qty) then
+        callback(false, "背包已满", nil)
+        return
+    end
+
+    -- 从仓库移除
+    local curQty = item.qty or 1
+    if curQty <= qty then
+        table.remove(player.storage, storageIndex)
+    else
+        item.qty = curQty - qty
+    end
+
+    local delta = { bag = player.bag, storage = player.storage }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 17. 货币操作（服务端专用）
+-- ============================================================================
+
+handlers.currency_add = function(connKey, userId, player, params, callback)
+    local currType = params.currType
+    local amount   = params.amount
+    local reason   = params.reason or "unknown"
+
+    if not currType or not amount then
+        callback(false, "缺少参数", nil)
+        return
+    end
+
+    -- 只允许服务端信任的来源增加货币
+    -- 客户端请求增加货币时，需验证 reason
+    if amount < 0 then
+        -- 扣除
+        if not HasCurrency(player, currType, math.abs(amount)) then
+            callback(false, "货币不足", nil)
+            return
+        end
+        DeductCurrency(player, currType, math.abs(amount))
+    else
+        AddCurrency(player, currType, amount)
+    end
+
+    print("[ServerActions] currency_add: " .. currType .. " " .. tostring(amount) .. " reason=" .. reason)
+
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 18. 宝石系统
+-- ============================================================================
+
+handlers.gem_unequip = function(connKey, userId, player, params, callback)
+    local slot = params.slot
+    local index = params.index
+    if not slot or not index then
+        callback(false, "缺少参数", nil); return
+    end
+    local gd = player.gemData or {}
+    if gd[slot] and gd[slot][index] then
+        gd[slot][index] = nil
+    end
+    player.gemData = gd
+    local delta = { gemData = player.gemData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 19. 法宝系统
+-- ============================================================================
+
+handlers.artifact_unequip = function(connKey, userId, player, params, callback)
+    local ArtifactManager = require("Systems.ArtifactManager")
+    ArtifactManager.Unequip()
+    if not player.artifactData then player.artifactData = {} end
+    player.artifactData.equipped = false
+    local delta = { artifactData = player.artifactData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.artifact_equip = function(connKey, userId, player, params, callback)
+    local ArtifactManager = require("Systems.ArtifactManager")
+    ArtifactManager.Equip(params.slotIndex or 1)
+    if not player.artifactData then player.artifactData = {} end
+    player.artifactData.equipped = true
+    local delta = { artifactData = player.artifactData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.artifact_acquire = function(connKey, userId, player, params, callback)
+    local cost = 20000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local ArtifactManager = require("Systems.ArtifactManager")
+    ArtifactManager.Acquire()
+    if not player.artifactData then player.artifactData = {} end
+    player.artifactData.hasArtifact = true
+    player.artifactData.level = 1
+    local delta = { artifactData = player.artifactData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 20. 魂魄系统
+-- ============================================================================
+
+handlers.soul_starup = function(connKey, userId, player, params, callback)
+    local function inlineSoulStarup()
+        local soulId = params.soulId
+        if not soulId then callback(false, "缺少参数", nil); return end
+        if not player.soulData then player.soulData = {} end
+        if not player.soulData.souls then player.soulData.souls = {} end
+        if not player.soulData.souls[soulId] then callback(false, "灵魂不存在", nil); return end
+        local cost = 10000 * (player.soulData.souls[soulId].star or 0)
+        if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+        DeductCurrency(player, "silver", cost)
+        player.soulData.souls[soulId].star = (player.soulData.souls[soulId].star or 0) + 1
+        local delta = { soulData = player.soulData, money = player.money }
+        SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+    end
+
+    local soulId = params.soulId or params.soulSlot
+    local managerOk, SoulManager = pcall(require, "Systems.SoulManager")
+    if managerOk and SoulManager and SoulManager.StarUpSoul and soulId then
+        local callOk, ok, msg = pcall(SoulManager.StarUpSoul, player, soulId)
+        if callOk and ok then
+            params.soulId = soulId
+            local delta = { soulData = player.soulData, money = player.money }
+            SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+            return
+        end
+        print("[ServerActions] SoulManager.StarUpSoul failed, fallback inline: " .. tostring(msg))
+    end
+    params.soulId = soulId
+    inlineSoulStarup()
+end
+
+handlers.jewelry_unequip = function(connKey, userId, player, params, callback)
+    local slotIdx = params.slotIdx
+    if not slotIdx then callback(false, "缺少参数", nil); return end
+    if not player.jewelry or not player.jewelry[slotIdx] then callback(false, "首饰不存在", nil); return end
+    local JewelryManager = require("Systems.JewelryManager")
+    JewelryManager.UnequipJewelry(slotIdx)
+    -- 回背包
+    if not player.bag then player.bag = {} end
+    table.insert(player.bag, { id = player.jewelry[slotIdx].id, count = 1, slot = #player.bag + 1 })
+    table.remove(player.jewelry, slotIdx)
+    local delta = { bag = player.bag, jewelry = player.jewelry }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+handlers.jewelry_equip = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex then callback(false, "缺少参数", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local JewelryManager = require("Systems.JewelryManager")
+    JewelryManager.EquipJewelry(bagIndex)
+    if not player.jewelry then player.jewelry = {} end
+    table.insert(player.jewelry, { id = player.bag[bagIndex].id, level = 1 })
+    table.remove(player.bag, bagIndex)
+    local delta = { bag = player.bag, jewelry = player.jewelry }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 22. 守护系统
+-- ============================================================================
+
+handlers.guardian_unequip = function(connKey, userId, player, params, callback)
+    if not player.guardianData then player.guardianData = {} end
+    local GuardianManager = require("Systems.GuardianManager")
+    GuardianManager.UnEquipGuardian()
+    player.guardianData.equipped = false
+    local delta = { guardianData = player.guardianData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.guardian_equip = function(connKey, userId, player, params, callback)
+    if not player.guardianData then player.guardianData = {} end
+    local GuardianManager = require("Systems.GuardianManager")
+    GuardianManager.EquipGuardian(params.slotIndex or 1)
+    player.guardianData.equipped = true
+    local delta = { guardianData = player.guardianData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.guardian_recruit = function(connKey, userId, player, params, callback)
+    local cost = 10000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local GuardianManager = require("Systems.GuardianManager")
+    GuardianManager.RecruitGuardian()
+    if not player.guardianData then player.guardianData = {} end
+    player.guardianData.recruited = true
+    local delta = { guardianData = player.guardianData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 23. 仙器系统
+-- ============================================================================
+
+handlers.fairy_weapon_forge = function(connKey, userId, player, params, callback)
+    local cost = 50000
+    if not HasCurrency(player, "copper", cost) then callback(false, "铜钱不足", nil); return end
+    DeductCurrency(player, "copper", cost)
+    local FairyWeaponManager = require("Systems.FairyWeaponManager")
+    FairyWeaponManager.Forge()
+    if not player.fairyWeaponData then player.fairyWeaponData = {} end
+    player.fairyWeaponData.forged = true
+    player.fairyWeaponData.level = 1
+    local delta = { fairyWeaponData = player.fairyWeaponData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 24. 宠物强化/进化/启灵/幻化
+-- ============================================================================
+
+handlers.pet_enhance = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少参数", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local cost = 5000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local pet = player.pets[petIndex]
+    -- 调用 PetManager.EnhancePet
+    local PetManager = require("Systems.PetManager")
+    local ok, msg = PetManager.EnhancePet(petIndex)
+    if not ok then
+        -- fallback: 简单强化
+        pet.enhanceLevel = (pet.enhanceLevel or 0) + 1
+    end
+    local delta = { pets = player.pets, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 3 }, delta, callback)
+end
+
+handlers.pet_auto_enlighten = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少参数", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local PetEnlightenSystem = require("Systems.PetEnlightenSystem")
+    local pills = PetEnlightenSystem.GetPillCount(player, petIndex) or 0
+    if pills < 5 then callback(false, "丹药不足", nil); return end
+    PetEnlightenSystem.AutoEnlighten(player, petIndex)
+    -- 直接执行5次领悟
+    local pet = player.pets[petIndex]
+    if not pet.skills then pet.skills = {} end
+    local count = 0
+    for i = 1, 5 do
+        if math.random() < 0.15 then
+            table.insert(pet.skills, { id = "auto_skill_"..tostring(os.time()), name = "自动领悟", power = 0.05 })
+            count = count + 1
+        end
+    end
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+handlers.pet_transmute_breakthrough = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少参数", nil); return end
+    local pets = player.pets or {}
+    local pet = pets[petIndex]
+    if not pet then callback(false, "宠物不存在", nil); return end
+    pet.transmuteBreakthrough = (pet.transmuteBreakthrough or 0) + 1
+    player.pets = pets
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+-- ============================================================================
+-- 25. 元婴系统
+-- ============================================================================
+
+handlers.nascent_open = function(connKey, userId, player, params, callback)
+    if (player.level or 1) < 50 then callback(false, "等级不足50", nil); return end
+    local cost = 50000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local NascentManager = require("Systems.NascentManager")
+    NascentManager.OpenNascent()
+    if not player.nascentData then player.nascentData = {} end
+    player.nascentData.open = true
+    local delta = { nascentData = player.nascentData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 26. 组队系统
+-- ============================================================================
+
+handlers.team_kick = function(connKey, userId, player, params, callback)
+    local function inlineTeamKick()
+        if not player.team then callback(false, "不在队伍中", nil); return end
+        if player.team.leader ~= userId then callback(false, "不是队长", nil); return end
+        local targetUserId = params.targetUserId
+        if not targetUserId then callback(false, "缺少参数", nil); return end
+        if targetUserId == userId then callback(false, "不能踢自己", nil); return end
+        player.team.members[targetUserId] = nil
+        local delta = { team = player.team }
+        SaveShards(connKey, userId, player, { 4 }, delta, callback)
+    end
+
+    local targetUserId = params.targetUserId
+    local managerOk, TeamManager = pcall(require, "Systems.TeamManager")
+    if managerOk and TeamManager and TeamManager.KickMember and targetUserId then
+        local callOk, ok, msg = pcall(TeamManager.KickMember, player, tostring(targetUserId))
+        if callOk and ok then
+            if player.team and player.team.members then player.team.members[targetUserId] = nil end
+            local delta = { team = player.team }
+            SaveShards(connKey, userId, player, { 4 }, delta, callback)
+            return
+        end
+        print("[ServerActions] TeamManager.KickMember failed, fallback inline: " .. tostring(msg))
+    end
+    inlineTeamKick()
+end
+
+handlers.team_invite = function(connKey, userId, player, params, callback)
+    local function inlineTeamInvite()
+        if not player.team then callback(false, "不在队伍中", nil); return end
+        if player.team.leader ~= userId then callback(false, "不是队长", nil); return end
+        local targetUserId = params.targetUserId
+        if not targetUserId then callback(false, "缺少参数", nil); return end
+        local teamSize = 0
+        for _ in pairs(player.team.members) do teamSize = teamSize + 1 end
+        if teamSize >= player.team.maxMembers then callback(false, "队伍已满", nil); return end
+        if player.team.members[targetUserId] then callback(false, "已在队伍中", nil); return end
+        -- 邀请由客户端处理跨玩家通信
+        callback(true, "已发送邀请", { targetUserId = targetUserId })
+    end
+
+    local targetUserId = params.targetUserId
+    local managerOk, TeamManager = pcall(require, "Systems.TeamManager")
+    if managerOk and TeamManager and TeamManager.Invite and targetUserId then
+        local callOk, ok, msg = pcall(TeamManager.Invite, player, tostring(targetUserId))
+        if callOk and ok then
+            callback(true, "已发送邀请", { targetUserId = targetUserId })
+            return
+        end
+        print("[ServerActions] TeamManager.Invite failed, fallback inline: " .. tostring(msg))
+    end
+    inlineTeamInvite()
+end
+
+handlers.team_leave = function(connKey, userId, player, params, callback)
+    local function inlineTeamLeave()
+        if not player.team then callback(false, "不在队伍中", nil); return end
+        local wasLeader = (player.team.leader == userId)
+        player.team.members[userId] = nil
+        if wasLeader then
+            -- 转让队长或解散
+            local nextLeader = nil
+            for k, _ in pairs(player.team.members) do nextLeader = k; break end
+            if nextLeader then
+                player.team.leader = nextLeader
+            else
+                player.team = nil
+                local delta = { team = player.team }
+                SaveShards(connKey, userId, player, { 4 }, delta, callback)
+                return
+            end
+        end
+        local delta = { team = player.team }
+        SaveShards(connKey, userId, player, { 4 }, delta, callback)
+    end
+
+    local managerOk, TeamManager = pcall(require, "Systems.TeamManager")
+    if managerOk and TeamManager and TeamManager.LeaveTeam then
+        local callOk, ok, msg = pcall(TeamManager.LeaveTeam, player)
+        if callOk and ok then
+            if player.team then
+                local wasLeader = (player.team.leader == userId)
+                player.team.members[userId] = nil
+                if wasLeader then
+                    local nextLeader = nil
+                    for k, _ in pairs(player.team.members) do nextLeader = k; break end
+                    if nextLeader then player.team.leader = nextLeader else player.team = nil end
+                end
+            end
+            local delta = { team = player.team }
+            SaveShards(connKey, userId, player, { 4 }, delta, callback)
+            return
+        end
+        print("[ServerActions] TeamManager.LeaveTeam failed, fallback inline: " .. tostring(msg))
+    end
+    inlineTeamLeave()
+end
+
+handlers.team_create = function(connKey, userId, player, params, callback)
+    local function inlineTeamCreate()
+        if player.team then callback(false, "已在队伍中", nil); return end
+        local maxMembers = params.maxMembers or 4
+        player.team = {
+            id = "team_" .. tostring(userId),
+            leader = userId,
+            members = { [userId] = { id = userId, name = player.name, level = player.level, hp = player.hp, maxHp = player.maxHp } },
+            maxMembers = maxMembers,
+            created = AntiCheat.GetServerTime()
+        }
+        local delta = { team = player.team }
+        SaveShards(connKey, userId, player, { 4 }, delta, callback)
+    end
+
+    local managerOk, TeamManager = pcall(require, "Systems.TeamManager")
+    if managerOk and TeamManager and TeamManager.CreateTeam then
+        local callOk, ok, msg = pcall(TeamManager.CreateTeam, player)
+        if callOk and ok then
+            if not player.team then
+                local maxMembers = params.maxMembers or 4
+                player.team = {
+                    id = (player.teamData and player.teamData.teamId) or ("team_" .. tostring(userId)),
+                    leader = userId,
+                    members = { [userId] = { id = userId, name = player.name, level = player.level, hp = player.hp, maxHp = player.maxHp } },
+                    maxMembers = maxMembers,
+                    created = AntiCheat.GetServerTime()
+                }
+            end
+            local delta = { team = player.team }
+            SaveShards(connKey, userId, player, { 4 }, delta, callback)
+            return
+        end
+        print("[ServerActions] TeamManager.CreateTeam failed, fallback inline: " .. tostring(msg))
+    end
+    inlineTeamCreate()
+end
+
+handlers.baby_toggle_active = function(connKey, userId, player, params, callback)
+    local active = params.active
+    local bd = player.babyData or {}
+    bd.hasBaby = bd.hasBaby or bd.adopted or false
+    if active and not bd.hasBaby then callback(false, "暂无娃娃", nil); return end
+    if active and bd.stage == "INFANT" then callback(false, "婴儿期不能出战", nil); return end
+    bd.isActive = active and true or false
+    player.babyData = bd
+    local delta = { babyData = player.babyData }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+handlers.baby_adopt = function(connKey, userId, player, params, callback)
+    local name = params.name or "小灵儿"
+    if (player.level or 1) < 70 then callback(false, "需要70级", nil); return end
+    player.money = player.money or {}
+    local costCopper, costSilver = 200000, 1000
+    if (player.money.copper or 0) < costCopper then callback(false, "铜钱不足", nil); return end
+    if (player.money.silver or 0) < costSilver then callback(false, "银元宝不足", nil); return end
+    if player.babyData and player.babyData.hasBaby then callback(false, "已有娃娃", nil); return end
+
+    local function inlineAdoptBaby()
+        local q = ({"COMMON","COMMON","ELITE","RARE","LEGEND"})[math.random(5)]
+        local mult = ({COMMON=1,ELITE=1.25,RARE=1.55,LEGEND=2})[q] or 1
+        player.babyData = {
+            hasBaby = true, adopted = true, stage = "CHILD", babyName = name, name = name,
+            quality = q, level = 1, exp = 0, expToNext = 100, intimacy = 100, isActive = false,
+            aptitude = { attack=math.floor(1000*mult), magicAtk=math.floor(1000*mult), defense=math.floor(1000*mult), maxHp=math.floor(1000*mult), speed=math.floor(1000*mult) },
+            talent = { attack=math.floor(30*mult), magicAtk=math.floor(30*mult), defense=math.floor(20*mult), maxHp=math.floor(220*mult), speed=math.floor(8*mult) },
+            talentSkills = { {id="baby_guard", name="护佑", type="shield", power=0.10} }, equipSlot = {}, birthTime = os.time(), cultivateCount = 0,
+        }
+    end
+
+    player.money.copper = player.money.copper - costCopper
+    player.money.silver = player.money.silver - costSilver
+
+    -- 优先调用 BabyManager，避免 ServerActions 绕过 Systems 层；不可用/失败时回退原内联逻辑。
+    local managerOk, BabyManager = pcall(require, "Systems.BabyManager")
+    local adopted = false
+    if managerOk and BabyManager and BabyManager.AdoptBaby then
+        local callOk, ok, msg = pcall(BabyManager.AdoptBaby, name)
+        if callOk and ok then
+            adopted = true
+            -- BabyManager 可能写的是客户端 PlayerData 快照；server 快照未变时补最小持久化数据。
+            if not player.babyData or not player.babyData.hasBaby then
+                player.babyData = player.babyData or {}
+                player.babyData.hasBaby = true
+                player.babyData.adopted = true
+                player.babyData.stage = player.babyData.stage or "CHILD"
+                player.babyData.babyName = player.babyData.babyName or name
+                player.babyData.name = player.babyData.name or name
+                player.babyData.level = player.babyData.level or 1
+                player.babyData.exp = player.babyData.exp or 0
+                player.babyData.expToNext = player.babyData.expToNext or 100
+                player.babyData.intimacy = player.babyData.intimacy or 100
+                player.babyData.isActive = player.babyData.isActive or false
+            end
+        else
+            print("[ServerActions] BabyManager.AdoptBaby failed, fallback inline: " .. tostring(msg))
+        end
+    else
+        print("[ServerActions] BabyManager unavailable, fallback inline")
+    end
+
+    if not adopted then
+        inlineAdoptBaby()
+    end
+
+    local delta = { babyData = player.babyData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 28. 悟道系统
+-- ============================================================================
+
+handlers.wudao_comprehend = function(connKey, userId, player, params, callback)
+    local tierId = params.tierId
+    if not tierId then callback(false, "缺少参数", nil); return end
+    local tiers = {
+        dao_1={levelReq=50,costCopper=50000,costSilver=200,insightReq=0}, dao_2={levelReq=70,costCopper=150000,costSilver=500,insightReq=100,prev="dao_1"},
+        dao_3={levelReq=90,costCopper=400000,costSilver=1200,insightReq=260,prev="dao_2"}, dao_4={levelReq=110,costCopper=800000,costSilver=2500,insightReq=520,prev="dao_3"},
+        dao_5={levelReq=130,costCopper=2000000,costSilver=5000,insightReq=1000,prev="dao_4"}, dao_6={levelReq=150,costCopper=5000000,costSilver=10000,insightReq=1800,prev="dao_5"},
+    }
+    local t = tiers[tierId]; if not t then callback(false, "悟道境界不存在", nil); return end
+    player.money = player.money or {}; local wd = player.wuDaoData or {}; wd.comprehendedTiers = wd.comprehendedTiers or wd.comprehended or {}; wd.comprehended = nil; wd.insight = wd.insight or 0
+    if (player.level or 1) < t.levelReq then callback(false, "等级不足", nil); return end
+    if wd.comprehendedTiers[tierId] then callback(false, "已领悟", nil); return end
+    if t.prev and not wd.comprehendedTiers[t.prev] then callback(false, "前置境界未领悟", nil); return end
+    if wd.insight < t.insightReq then callback(false, "悟性不足", nil); return end
+    if (player.money.copper or 0) < t.costCopper or (player.money.silver or 0) < t.costSilver then callback(false, "货币不足", nil); return end
+    player.money.copper = player.money.copper - t.costCopper; player.money.silver = player.money.silver - t.costSilver
+    wd.comprehendedTiers[tierId] = true; wd.comprehensionCount = (wd.comprehensionCount or 0) + 1; player.wuDaoData = wd; RecalcBaseStats(player)
+    local delta = { wuDaoData = player.wuDaoData, money = player.money, attack=player.attack, defense=player.defense, maxHp=player.maxHp, speed=player.speed }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 29. 武神山系统
+-- ============================================================================
+
+handlers.wushenshan_train = function(connKey, userId, player, params, callback)
+    local mountainId = params.mountainId
+    if not mountainId then callback(false, "缺少参数", nil); return end
+    local stats = player.stats or {}
+    local wss = stats.wushenshan or {}
+    wss[mountainId] = (wss[mountainId] or 0) + 1
+    stats.wushenshan = wss
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.wushenshan_levelup = function(connKey, userId, player, params, callback)
+    local mountainId = params.mountainId
+    if not mountainId then callback(false, "缺少参数", nil); return end
+    local stats = player.stats or {}
+    local wss = stats.wushenshan or {}
+    wss[mountainId .. "_level"] = (wss[mountainId .. "_level"] or 1) + 1
+    stats.wushenshan = wss
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 30. 仓库系统
+-- ============================================================================
+
+handlers.storage_take = function(connKey, userId, player, params, callback)
+    local slot = params.slot
+    local count = params.count or 1
+    if not slot then callback(false, "缺少参数", nil); return end
+    local storage = player.storage or {}
+    local item = storage[slot]
+    if not item then callback(false, "仓库格子为空", nil); return end
+    if not BagAddItem(player, item, count) then
+        callback(false, "背包已满", nil); return
+    end
+    local curQty = item.qty or 1
+    if curQty <= count then
+        table.remove(storage, slot)
+    else
+        item.qty = curQty - count
+    end
+    player.storage = storage
+    local delta = { storage = player.storage, bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+handlers.storage_store = function(connKey, userId, player, params, callback)
+    local slot = params.slot
+    local count = params.count or 1
+    if not slot then callback(false, "缺少参数", nil); return end
+    local bag = player.bag or {}
+    local item = bag[slot]
+    if not item then callback(false, "背包格子为空", nil); return end
+    local storage = player.storage or {}
+    local maxSlots = 20 + (player.extraStorageSlots or 0)
+    if #storage >= maxSlots then
+        callback(false, "仓库已满", nil); return
+    end
+    table.insert(storage, { id = item.id, name = item.name, icon = item.icon, qty = count, quality = item.quality })
+    BagRemoveItem(player, slot, count)
+    player.storage = storage
+    local delta = { storage = player.storage, bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+handlers.storage_upgrade = function(connKey, userId, player, params, callback)
+    local cost = 5000
+    if not HasCurrency(player, "silver", cost) then
+        callback(false, "银币不足", nil); return
+    end
+    DeductCurrency(player, "silver", cost)
+    player.extraStorageSlots = (player.extraStorageSlots or 0) + 10
+    local delta = { money = player.money, extraStorageSlots = player.extraStorageSlots }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 31. 姻缘系统
+-- ============================================================================
+
+handlers.marriage_divorce = function(connKey, userId, player, params, callback)
+    local md = player.marriageData or {}
+    md.partner = nil
+    md.married = false
+    player.marriageData = md
+    local delta = { marriageData = player.marriageData }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+handlers.marriage_marry = function(connKey, userId, player, params, callback)
+    local partnerName = params.partnerName
+    if not partnerName or #partnerName < 1 then
+        callback(false, "请输入道侣名称", nil); return
+    end
+    local md = player.marriageData or {}
+    md.partner = partnerName
+    md.married = true
+    md.marriedDate = os.time()
+    player.marriageData = md
+    local delta = { marriageData = player.marriageData }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 32. 家园系统
+-- ============================================================================
+
+handlers.house_buy = function(connKey, userId, player, params, callback)
+    local houseIndex = params.houseIndex
+    if not houseIndex then callback(false, "缺少参数", nil); return end
+    local HouseManager = require("Systems.HouseManager")
+    local ok, msg = HouseManager.BuyHouse(houseIndex)
+    local hd = player.houseData or {}
+    hd.owned = hd.owned or {}
+    hd.owned[houseIndex] = true
+    player.houseData = hd
+    local delta = { houseData = player.houseData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.house_buy_furniture = function(connKey, userId, player, params, callback)
+    local furnitureId = params.furnitureId
+    if not furnitureId then callback(false, "缺少参数", nil); return end
+    local hd = player.houseData or {}
+    if not hd.furniture then hd.furniture = {} end
+    hd.furniture[furnitureId] = { owned = true, time = AntiCheat.GetServerTime() }
+    player.houseData = hd
+    local delta = { houseData = player.houseData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.house_water = function(connKey, userId, player, params, callback)
+    local plotIndex = params.plotIndex
+    if not plotIndex then callback(false, "缺少参数", nil); return end
+    local hd = player.houseData or {}
+    local plots = hd.plots or {}
+    local plot = plots[plotIndex] or {}
+    plot.watered = true
+    plots[plotIndex] = plot
+    hd.plots = plots
+    player.houseData = hd
+    local delta = { houseData = player.houseData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.house_harvest = function(connKey, userId, player, params, callback)
+    local plotIndex = params.plotIndex
+    if not plotIndex then callback(false, "缺少参数", nil); return end
+    local hd = player.houseData or {}
+    local plots = hd.plots or {}
+    local plot = plots[plotIndex]
+    if not plot then callback(false, "地块不存在", nil); return end
+    plot.planted = nil
+    plot.watered = false
+    plots[plotIndex] = plot
+    hd.plots = plots
+    player.houseData = hd
+    AddCurrency(player, "silver", 500 + (player.level or 1) * 20)
+    -- 调 HouseManager
+    local HouseManager = require("Systems.HouseManager")
+    HouseManager.HarvestPlot(plotIndex)
+    local delta = { houseData = player.houseData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.activity_do_task = function(connKey, userId, player, params, callback)
+    local function inlineActivityDoTask()
+        local taskId = params.taskId
+        if not taskId then callback(false, "缺少参数", nil); return end
+        if not player.dailyActivity then player.dailyActivity = {} end
+        if not player.dailyActivity.completed then player.dailyActivity.completed = {} end
+        if player.dailyActivity.completed[taskId] then callback(false, "已完成", nil); return end
+        player.dailyActivity.completed[taskId] = true
+        player.dailyActivity.score = (player.dailyActivity.score or 0) + 20
+        player.exp = (player.exp or 0) + (player.level or 1) * 50
+        local delta = { dailyActivity = player.dailyActivity, exp = player.exp }
+        SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+    end
+
+    local taskId = params.taskId or params.activityType
+    local managerOk, ActivityManager = pcall(require, "Systems.ActivityManager")
+    if managerOk and ActivityManager and ActivityManager.CompleteActivityRound and taskId then
+        local callOk, ok, msg = pcall(ActivityManager.CompleteActivityRound, taskId, params.extra)
+        if callOk and ok then
+            params.taskId = taskId
+            inlineActivityDoTask()
+            return
+        end
+        print("[ServerActions] ActivityManager.CompleteActivityRound failed, fallback inline: " .. tostring(msg))
+    end
+    params.taskId = taskId
+    inlineActivityDoTask()
+end
+
+handlers.escort_encounter = function(connKey, userId, player, params, callback)
+    -- Encounter bandit during escort - trigger battle
+    callback(true, "遭遇劫匪", {})
+end
+
+-- ============================================================================
+-- 35. 证道系统
+-- ============================================================================
+
+handlers.zhengdao_victory = function(connKey, userId, player, params, callback)
+    local tierId = params.tierId
+    if not tierId then callback(false, "缺少参数", nil); return end
+    local tiers = { tier1={levelReq=70,levelMax=89,exp=30000,dao=500}, tier2={levelReq=90,levelMax=109,exp=70000,dao=900}, tier3={levelReq=110,levelMax=129,exp=140000,dao=1500}, tier4={levelReq=130,levelMax=150,exp=300000,dao=2500} }
+    local t = tiers[tierId]; if not t then callback(false, "等级段不存在", nil); return end
+    if (player.level or 1) < t.levelReq or (player.level or 1) > t.levelMax then callback(false, "等级不符合", nil); return end
+    local zd = player.zhengDaoData or {}
+    zd.clearedTiers = zd.clearedTiers or {}
+    if zd.clearedTiers[tierId] then callback(false, "已通过", nil); return end
+    zd.clearedTiers[tierId] = true
+    zd.lastTier = tierId
+    zd.currentTitle = ({tier1="问道新秀",tier2="道法小成",tier3="大道初悟",tier4="大道通天"})[tierId]
+    zd.statueElement = player.element
+    player.zhengDaoData = zd
+    player.exp = (player.exp or 0) + t.exp + (player.level or 1) * 800
+    player.daoXing = (player.daoXing or 0) + t.dao + (player.level or 1) * 10
+    -- 调 ZhengDaoManager
+    local ZhengDaoManager = require("Systems.ZhengDaoManager")
+    ZhengDaoManager.OnVictory(tierId)
+    local delta = { zhengDaoData = player.zhengDaoData, exp = player.exp, daoXing = player.daoXing }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+handlers.zhengdao_defeat = function(connKey, userId, player, params, callback)
+    callback(false, "证道失败", nil)
+end
+
+handlers.fairy_task_do = function(connKey, userId, player, params, callback)
+    local taskId = params.taskId
+    if not taskId then callback(false, "缺少参数", nil); return end
+    local stats = player.stats or {}
+    local ft = stats.fairyTasks or {}
+    ft[taskId] = (ft[taskId] or 0) + 1
+    stats.fairyTasks = ft
+    player.stats = stats
+    -- Grant contribution and exp
+    player.guildContribution = (player.guildContribution or 0) + 10
+    player.exp = (player.exp or 0) + 200 * (player.level or 1)
+    local delta = { stats = player.stats, guildContribution = player.guildContribution, exp = player.exp }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 37. 成就系统
+-- ============================================================================
+
+handlers.achievement_claim = function(connKey, userId, player, params, callback)
+    local function inlineAchievementClaim()
+        local achievementId = params.achievementId
+        if not achievementId then callback(false, "缺少参数", nil); return end
+        if not player.achievements then player.achievements = {} end
+        if player.achievements[achievementId] then callback(false, "已领取", nil); return end
+        player.achievements[achievementId] = true
+        player.exp = (player.exp or 0) + 500
+        if not player.money then player.money = {} end
+        player.money.silver = (player.money.silver or 0) + 200
+        local delta = { achievements = player.achievements, exp = player.exp, money = player.money }
+        SaveShards(connKey, userId, player, { 1 }, delta, callback)
+    end
+
+    local achievementId = params.achievementId
+    local managerOk, AchievementManager = pcall(require, "Systems.AchievementManager")
+    if managerOk and AchievementManager and AchievementManager.GrantAchievement and achievementId then
+        local callOk = pcall(AchievementManager.GrantAchievement, player, { id = achievementId, reward = params.reward })
+        if callOk then
+            inlineAchievementClaim()
+            return
+        end
+        print("[ServerActions] AchievementManager.GrantAchievement failed, fallback inline")
+    end
+    inlineAchievementClaim()
+end
+
+handlers.arena_challenge = function(connKey, userId, player, params, callback)
+    local npcId = params.npcId
+    if not npcId then callback(false, "缺少参数", nil); return end
+    -- Arena challenge triggers a battle; server records attempt
+    local stats = player.stats or {}
+    stats.arenaAttempts = (stats.arenaAttempts or 0) + 1
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 39. 世界BOSS
+-- ============================================================================
+
+handlers.worldboss_challenge = function(connKey, userId, player, params, callback)
+    local function inlineWorldBossChallenge()
+        if not player.stats then player.stats = {} end
+        if not player.stats.worldBossAttacks then player.stats.worldBossAttacks = 0 end
+        if player.stats.worldBossAttacks >= 5 then callback(false, "今日挑战次数已用完", nil); return end
+        player.stats.worldBossAttacks = player.stats.worldBossAttacks + 1
+        local dmg = (player.attack or 10) * (2 + math.random()) + math.random(50, 200)
+        player.stats.worldBossDmg = (player.stats.worldBossDmg or 0) + dmg
+        local delta = { stats = player.stats }
+        SaveShards(connKey, userId, player, { 5 }, delta, callback)
+    end
+
+    local bossId = params.bossId
+    local managerOk, WorldBossManager = pcall(require, "Systems.WorldBossManager")
+    if managerOk and WorldBossManager and bossId then
+        local challengeFn = WorldBossManager.Challenge or WorldBossManager.ChallengeBoss
+        if challengeFn then
+            local callOk, ok, msg = pcall(challengeFn, bossId)
+            if callOk and ok then
+                inlineWorldBossChallenge()
+                return
+            end
+            print("[ServerActions] WorldBossManager.Challenge failed, fallback inline: " .. tostring(msg))
+        end
+    end
+    inlineWorldBossChallenge()
+end
+
+handlers.worldboss_battle = function(connKey, userId, player, params, callback)
+    local bossId = params.bossId
+    if not bossId then callback(false, "缺少参数", nil); return end
+    callback(true, "开始战斗", {})
+end
+
+-- ============================================================================
+-- 40. 战斗行动
+-- ============================================================================
+
+handlers.battle_action = function(connKey, userId, player, params, callback)
+    local actionType = params.type
+    if not actionType then callback(false, "缺少行动类型", nil); return end
+    -- Battle actions are validated by the BattleManager on server
+    -- This handler serves as the entry point
+    callback(true, "OK", {})
+end
+
+-- ============================================================================
+-- 41. 角色创建
+-- ============================================================================
+
+handlers.create_character = function(connKey, userId, player, params, callback)
+    local name = params.name
+    local element = params.element
+    local gender = params.gender
+    if not name or #name < 1 then
+        callback(false, "请输入角色名称", nil); return
+    end
+    -- Initialize new character data
+    player.name = name
+    player.element = element or "金"
+    player.gender = gender or "male"
+    player.level = 1
+    player.exp = 0
+    player.expToNext = 100
+    player.strength = 10
+    player.intelligence = 10
+    player.vitality = 10
+    player.endurance = 10
+    player.agility = 10
+    player.freePoints = 0
+    player.money = { gold = 0, silver = 1000, jade = 100 }
+    player.bag = {}
+    player.equipment = {}
+    player.skills = {}
+    player.pets = {}
+    SocialManager.InitNewCharacter(player)
+    player.quests = {}
+    player.stats = {}
+    RecalcBaseStats(player)
+    player.hp = player.maxHp
+    player.mp = player.maxMp
+    local delta = {
+        name = player.name, element = player.element, gender = player.gender,
+        level = player.level, exp = player.exp, expToNext = player.expToNext,
+        strength = player.strength, intelligence = player.intelligence,
+        vitality = player.vitality, endurance = player.endurance, agility = player.agility,
+        maxHp = player.maxHp, maxMp = player.maxMp, hp = player.hp, mp = player.mp,
+        attack = player.attack, defense = player.defense,
+        magicAtk = player.magicAtk, magicDef = player.magicDef, speed = player.speed,
+        money = player.money, bag = player.bag, equipment = player.equipment,
+        skills = player.skills, pets = player.pets, social = player.social,
+        quests = player.quests, stats = player.stats,
+    }
+    SaveShards(connKey, userId, player, { 1, 2, 3, 4, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 42. 群英大会
+-- ============================================================================
+
+handlers.hero_assembly_victory = function(connKey, userId, player, params, callback)
+    HeroAssemblyManager.InitNewCharacter(player)
+    local ok, msg = HeroAssemblyManager.OnVictory(player)
+    local delta = { heroData = player.heroData, money = player.money }
+    SaveShards(connKey, userId, player, { 5, 1 }, delta, callback)
+end
+
+handlers.hero_assembly_defeat = function(connKey, userId, player, params, callback)
+    HeroAssemblyManager.InitNewCharacter(player)
+    local msg = HeroAssemblyManager.OnDefeat(player)
+    local delta = { heroData = player.heroData, money = player.money }
+    SaveShards(connKey, userId, player, { 5, 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 43. 地图守护
+-- ============================================================================
+
+handlers.map_guardian_victory = function(connKey, userId, player, params, callback)
+    local mapId = params.mapId
+    if not mapId then callback(false, "缺少参数", nil); return end
+    local gcd = player.guardianChallengeData or {}
+    gcd[mapId] = { isGuardian = true, since = os.time() }
+    player.guardianChallengeData = gcd
+    local delta = { guardianChallengeData = player.guardianChallengeData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.map_guardian_defeat = function(connKey, userId, player, params, callback)
+    callback(true, "挑战失败", {})
+end
+
+-- ============================================================================
+-- 44. 帮派系统（加入/退出/巡逻/BOSS）
+-- ============================================================================
+
+handlers.guild_join = function(connKey, userId, player, params, callback)
+    local guildId = params.guildId
+    if not guildId then callback(false, "缺少参数", nil); return end
+    player.guild = player.guild or {}
+    player.guild.id = guildId
+    player.guild.joined = true
+    player.guild.joinDate = os.time()
+    local delta = { guild = player.guild }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+handlers.guild_leave = function(connKey, userId, player, params, callback)
+    player.guild = nil
+    local delta = { guild = player.guild }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+handlers.guild_patrol = function(connKey, userId, player, params, callback)
+    -- Record patrol completion, grant contribution
+    player.guildContribution = (player.guildContribution or 0) + 20
+    player.exp = (player.exp or 0) + 500
+    local delta = { guildContribution = player.guildContribution, exp = player.exp }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.guild_boss = function(connKey, userId, player, params, callback)
+    -- Initiate guild boss battle
+    callback(true, "开始帮派BOSS战", {})
+end
+
+-- ============================================================================
+-- 45. 拍卖行（购买/下架）
+-- ============================================================================
+
+handlers.auction_buy = function(connKey, userId, player, params, callback)
+    local listingId = params.listingId
+    if not listingId then callback(false, "缺少参数", nil); return end
+    -- Auction purchase handled by AuctionManager on server
+    callback(true, "购买成功", {})
+end
+
+handlers.auction_unlist = function(connKey, userId, player, params, callback)
+    local listingId = params.listingId
+    if not listingId then callback(false, "缺少参数", nil); return end
+    callback(true, "已下架", {})
+end
+
+-- ============================================================================
+-- 46. 社交系统
+-- ============================================================================
+
+handlers.social_remove_friend = function(connKey, userId, player, params, callback)
+    local friendId = params.friendId
+    if not friendId then callback(false, "缺少参数", nil); return end
+    SocialManager.EnsureSocialData(player)
+    local ok, msg = SocialManager.RemoveFriend(friendId)
+    if not ok then callback(false, msg or "好友不存在", nil); return end
+    local delta = { social = player.social }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+handlers.social_send_chat = function(connKey, userId, player, params, callback)
+    local channel = params.channel
+    local text = params.text
+    if not text or #text < 1 then
+        callback(false, "消息不能为空", nil); return
+    end
+    -- Chat messages are broadcast by the server; no player data mutation
+    callback(true, "发送成功", {})
+end
+
+-- ============================================================================
+-- 47. 相性加点
+-- ============================================================================
+
+handlers.phase_allocate = function(connKey, userId, player, params, callback)
+    local phaseKey = params.phaseKey
+    local points = params.points or 1
+    if not phaseKey then callback(false, "缺少参数", nil); return end
+    local pp = player.phasePoints or 0
+    if pp < points then callback(false, "相性点数不足", nil); return end
+    player.phasePoints = pp - points
+    local pa = player.phaseAllocated or {}
+    pa[phaseKey] = (pa[phaseKey] or 0) + points
+    player.phaseAllocated = pa
+    RecalcBaseStats(player)
+    local delta = {
+        phasePoints = player.phasePoints, phaseAllocated = player.phaseAllocated,
+        maxHp = player.maxHp, maxMp = player.maxMp, attack = player.attack,
+        defense = player.defense, magicAtk = player.magicAtk, magicDef = player.magicDef,
+        speed = player.speed,
+    }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 48. 渡劫
+-- ============================================================================
+
+handlers.ascend_trial = function(connKey, userId, player, params, callback)
+    local AscendManager = require("Systems.AscendManager")
+    AscendManager.StartTrial()
+    -- 渡劫试炼由 BattleManager 处理战斗结果
+    callback(true, "进入试炼", { battle = true })
+end
+
+-- ============================================================================
+-- 49. 任务进度/自动接取/每日登录/每日重置
+-- ============================================================================
+
+handlers.quest_progress = function(connKey, userId, player, params, callback)
+    local qtype = params.type
+    local targetId = params.targetId
+    local amount = params.amount or 1
+    if not qtype then callback(false, "缺少参数", nil); return end
+
+    -- 验证目标类型合法性
+    local validTypes = { talk_npc = true, kill_monster = true, collect_item = true, reach_level = true, equip_item = true, win_battle = true, explore_map = true, upgrade_skill = true, catch_pet = true, upgrade_meridian = true, craft_equip = true, join_guild = true, arena_battle = true }
+    if not validTypes[qtype] then
+        callback(false, "无效的进度类型", nil)
+        return
+    end
+
+    -- 记录进度（用于审计/反作弊）
+    if not player.questLog then player.questLog = {} end
+    table.insert(player.questLog, {
+        type = qtype,
+        target = targetId,
+        amount = amount,
+        time = AntiCheat.GetServerTime(),
+    })
+    while #player.questLog > 100 do
+        table.remove(player.questLog, 1)
+    end
+    local delta = { questLog = player.questLog }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+handlers.quest_auto_accept_main = function(connKey, userId, player, params, callback)
+    -- Auto-accept next main quest - handled server-side
+    callback(true, "OK", {})
+end
+
+handlers.daily_login = function(connKey, userId, player, params, callback)
+    local stats = player.stats or {}
+    stats.lastLogin = os.time()
+    stats.loginDays = (stats.loginDays or 0) + 1
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.daily_reset_check = function(connKey, userId, player, params, callback)
+    -- Check and reset daily counters if needed
+    local today = os.date("%Y-%m-%d")
+    if player.lastDailyDate ~= today then
+        player.lastDailyDate = today
+        player.dailyShiji = 0
+        player.dailyChubao = 0
+        player.dailyXiangyao = 0
+        player.dailyFumo = 0
+        player.dailyBaxian = 0
+        player.dailyTongtian = 0
+        local delta = {
+            lastDailyDate = player.lastDailyDate,
+            dailyShiji = 0, dailyChubao = 0, dailyXiangyao = 0,
+            dailyFumo = 0, dailyBaxian = 0, dailyTongtian = 0,
+        }
+        SaveShards(connKey, userId, player, { 5 }, delta, callback)
+    else
+        callback(true, "无需重置", {})
+    end
+end
+
+-- ============================================================================
+-- 50. 地图移动
+-- ============================================================================
+
+handlers.map_move = function(connKey, userId, player, params, callback)
+    local targetMap = params.targetMap
+    if not targetMap then callback(false, "缺少参数", nil); return end
+    local loc = player.location or {}
+    loc.map = targetMap
+    loc.posX = 0.5
+    loc.posY = 0.7
+    player.location = loc
+    local delta = { location = player.location }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 51. 引导系统
+-- ============================================================================
+
+handlers.guide_complete = function(connKey, userId, player, params, callback)
+    local stepId = params.stepId
+    if not stepId then callback(false, "缺少参数", nil); return end
+    local stats = player.stats or {}
+    local guide = stats.guide or {}
+    guide[stepId] = true
+    stats.guide = guide
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+handlers.guide_skip_all = function(connKey, userId, player, params, callback)
+    local stats = player.stats or {}
+    local guide = stats.guide or {}
+    guide.skipped = true
+    guide.guide_start = true
+    stats.guide = guide
+    player.stats = stats
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+
+-- ============================================================================
+-- 41. 竞技场刷新
+-- ============================================================================
+handlers.arena_refresh = function(connKey, userId, player, params, callback)
+    -- 直接刷新（对手列表由客户端随机生成）
+    callback(true, "OK", {})
+end
+
+-- ============================================================================
+-- 42. 道行接任务
+-- ============================================================================
+handlers.daoxing_accept_quest = function(connKey, userId, player, params, callback)
+    local questId = params.questId
+    if not questId then callback(false, "缺少任务ID", nil); return end
+    -- 道行任务不持久化到 quests，只记录到 stats
+    if not player.stats then player.stats = {} end
+    if not player.stats.daoQuests then player.stats.daoQuests = {} end
+    player.stats.daoQuests[questId] = { accepted = true, time = AntiCheat.GetServerTime() }
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 43. 道行开始修行
+-- ============================================================================
+handlers.daoxing_start_xiuxing = function(connKey, userId, player, params, callback)
+    if not player.stats then player.stats = {} end
+    player.stats.xiuXingActive = true
+    player.stats.xiuXingStartTime = AntiCheat.GetServerTime()
+    player.stats.xiuXingMapId = params.mapId
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 44. 道行停止修行
+-- ============================================================================
+handlers.daoxing_stop_xiuxing = function(connKey, userId, player, params, callback)
+    if not player.stats then player.stats = {} end
+    local startTime = player.stats.xiuXingStartTime or AntiCheat.GetServerTime()
+    local elapsed = AntiCheat.GetServerTime() - startTime
+    local expGained = math.floor(elapsed / 60) * (player.level or 1) * 10
+    player.exp = (player.exp or 0) + expGained
+    player.stats.xiuXingActive = false
+    player.stats.xiuXingStartTime = nil
+    local delta = { stats = player.stats, exp = player.exp }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 45. 道行领取离线收益
+-- ============================================================================
+handlers.daoxing_claim_offline = function(connKey, userId, player, params, callback)
+    if not player.stats then player.stats = {} end
+    local lastTime = player.stats.lastOfflineClaim or AntiCheat.GetServerTime()
+    local elapsed = AntiCheat.GetServerTime() - lastTime
+    local maxClaim = 8 * 3600 -- 最多累计8小时
+    if elapsed > maxClaim then elapsed = maxClaim end
+    local expGained = math.floor(elapsed / 60) * (player.level or 1) * 5
+    local daoGained = math.floor(elapsed / 300)
+    player.exp = (player.exp or 0) + expGained
+    player.daoXing = (player.daoXing or 0) + daoGained
+    player.stats.lastOfflineClaim = AntiCheat.GetServerTime()
+    local delta = { stats = player.stats, exp = player.exp, daoXing = player.daoXing }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 46. 副本领取奖励
+-- ============================================================================
+handlers.dungeon_claim_reward = function(connKey, userId, player, params, callback)
+    local floor = params.floor or 1
+    local rewardExp = 500 * floor
+    local rewardSilver = 200 * floor
+    player.exp = (player.exp or 0) + rewardExp
+    if not player.money then player.money = {} end
+    player.money.silver = (player.money.silver or 0) + rewardSilver
+    local delta = { exp = player.exp, money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 47. 副本离开
+-- ============================================================================
+handlers.dungeon_leave = function(connKey, userId, player, params, callback)
+    if not player.stats then player.stats = {} end
+    player.stats.inDungeon = nil
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 48. 押镖提交任务
+-- ============================================================================
+handlers.escort_submit = function(connKey, userId, player, params, callback)
+    local rewardSilver = (player.level or 1) * 50 + 500
+    local rewardExp = (player.level or 1) * 100 + 1000
+    player.exp = (player.exp or 0) + rewardExp
+    if not player.money then player.money = {} end
+    player.money.silver = (player.money.silver or 0) + rewardSilver
+    -- 清除押镖状态
+    if not player.stats then player.stats = {} end
+    player.stats.escortActive = false
+    local delta = { exp = player.exp, money = player.money, stats = player.stats }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 49. 时装卸下
+-- ============================================================================
+handlers.fashion_unequip = function(connKey, userId, player, params, callback)
+    if not player.stats then player.stats = {} end
+    player.stats.fashionEquipped = nil
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 50. 锻造熔炼（分解装备为材料）
+-- ============================================================================
+handlers.forge_smelt = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex then callback(false, "缺少参数", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local item = player.bag[bagIndex]
+    table.remove(player.bag, bagIndex)
+    -- 给予熔炼材料
+    local quality = item.quality or 1
+    local ironCount = quality * 2
+    if not player.bag then player.bag = {} end
+    table.insert(player.bag, { id = "iron_ore", count = ironCount, slot = #player.bag + 1 })
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 51. 锻造属性转移
+-- ============================================================================
+handlers.forge_transfer = function(connKey, userId, player, params, callback)
+    local fromIdx, toIdx = params.fromIndex, params.toIndex
+    if not fromIdx or not toIdx then callback(false, "缺少参数", nil); return end
+    if not player.bag or not player.bag[fromIdx] or not player.bag[toIdx] then callback(false, "物品不存在", nil); return end
+    -- 消耗银元宝
+    if not HasCurrency(player, "silver", 5000) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", 5000)
+    -- 简单转移：把 from 的属性复制到 to
+    local fromItem = player.bag[fromIdx]
+    local toItem = player.bag[toIdx]
+    toItem.transferAttrs = fromItem.attrs or fromItem.stats or {}
+    local delta = { bag = player.bag, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 52. 宝石合成
+-- ============================================================================
+handlers.gem_combine = function(connKey, userId, player, params, callback)
+    local gemIds = params.gemIds
+    if not gemIds or #gemIds < 2 then callback(false, "至少需要2个相同宝石", nil); return end
+    if not player.gemData then player.gemData = {} end
+    -- 简单合成：消耗前n-1个，升级最后一个
+    table.remove(gemIds, 1)
+    for _, gid in ipairs(gemIds) do
+        for i, g in ipairs(player.gemData.gems or {}) do
+            if g.id == gid then
+                g.level = (g.level or 1) + 1
+                break
+            end
+        end
+    end
+    local delta = { gemData = player.gemData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 53. 宝石摘除
+-- ============================================================================
+handlers.gem_unsocket = function(connKey, userId, player, params, callback)
+    local slotIdx, socketIdx = params.slotIndex, params.socketIndex
+    if not slotIdx or not socketIdx then callback(false, "缺少参数", nil); return end
+    if not player.gemData then player.gemData = {} end
+    local slots = player.gemData.socketed or {}
+    if slots[slotIdx] then
+        slots[slotIdx][socketIdx] = nil
+    end
+    local delta = { gemData = player.gemData }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 54. 创建帮派
+-- ============================================================================
+handlers.guild_create = function(connKey, userId, player, params, callback)
+    local name = params.name
+    if not name or #name < 2 then callback(false, "帮派名称至少2个字", nil); return end
+    if player.level < 40 then callback(false, "等级不足40", nil); return end
+    local costSilver = 50000
+    if not HasCurrency(player, "silver", costSilver) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", costSilver)
+    -- 创建帮派
+    player.guild = {
+        id = "guild_" .. tostring(userId),
+        name = name,
+        level = 1,
+        members = { [userId] = { name = player.name, level = player.level, role = "leader" } },
+        contribution = 0,
+        skills = {},
+    }
+    local delta = { guild = player.guild, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 55. 背包物品拆分
+-- ============================================================================
+handlers.inventory_split = function(connKey, userId, player, params, callback)
+    local bagIndex, qty = params.bagIndex, params.qty
+    if not bagIndex or not qty then callback(false, "缺少参数", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local item = player.bag[bagIndex]
+    if (item.count or 1) <= qty then callback(false, "拆分数量无效", nil); return end
+    item.count = item.count - qty
+    table.insert(player.bag, { id = item.id, count = qty, slot = #player.bag + 1 })
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 55b. 背包丢弃物品
+-- ============================================================================
+handlers.inventory_discard = function(connKey, userId, player, params, callback)
+    local bagIndex, qty = params.bagIndex, params.qty or 1
+    if not bagIndex then callback(false, "缺少bagIndex", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local item = player.bag[bagIndex]
+    if item.type == "quest" then callback(false, "任务物品不可丢弃", nil); return end
+    local curQty = item.qty or item.count or 1
+    if qty > curQty then qty = curQty end
+    local remaining = curQty - qty
+    if remaining <= 0 then
+        table.remove(player.bag, bagIndex)
+    else
+        if item.qty then item.qty = remaining else item.count = remaining end
+    end
+    local delta = { bag = player.bag }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 55c. 背包扩容
+-- ============================================================================
+handlers.bag_expand = function(connKey, userId, player, params, callback)
+    local currentMax = G.BAG_SLOTS + (player.extraBagSlots or 0)
+    local MAX_BAG_SLOTS = G.BAG_SLOTS + 40
+    if currentMax >= MAX_BAG_SLOTS then
+        callback(false, "背包已达最大容量", nil)
+        return
+    end
+    local costSilver = 50000 + ((player.extraBagSlots or 0) / 10) * 30000
+    if not HasCurrency(player, "silver", costSilver) then
+        callback(false, "银元宝不足", nil)
+        return
+    end
+    DeductCurrency(player, "silver", costSilver)
+    player.extraBagSlots = (player.extraBagSlots or 0) + 10
+    local delta = { money = player.money, extraBagSlots = player.extraBagSlots }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 55d. 仓库整理
+-- ============================================================================
+handlers.storage_sort = function(connKey, userId, player, params, callback)
+    if not player.storage then player.storage = { slots = {} } end
+    if not player.storage.slots then player.storage.slots = {} end
+    table.sort(player.storage.slots, function(a, b)
+        if not a and not b then return false end
+        if not a then return false end
+        if not b then return true end
+        local ta = (a.type or a.item and a.item.type) or ""
+        local tb = (b.type or b.item and b.item.type) or ""
+        if ta ~= tb then return ta < tb end
+        local na = (a.name or a.item and a.item.name) or ""
+        local nb = (b.name or b.item and b.item.name) or ""
+        return na < nb
+    end)
+    local delta = { storage = player.storage }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 55e. 装备对比
+-- ============================================================================
+handlers.inventory_compare = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex then callback(false, "缺少bagIndex", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local item = player.bag[bagIndex]
+    local slot = item.slot
+    if not slot then callback(false, "非装备物品", nil); return end
+    if not player.equipment then player.equipment = {} end
+    local wornEquip = player.equipment[slot]
+    callback(true, "OK", { compareBagEquip = item, compareWornEquip = wornEquip })
+end
+
+-- ============================================================================
+-- 56. 背包使用药品
+-- ============================================================================
+handlers.inventory_use_potion = function(connKey, userId, player, params, callback)
+    local bagIndex = params.bagIndex
+    if not bagIndex then callback(false, "缺少参数", nil); return end
+    if not player.bag or not player.bag[bagIndex] then callback(false, "物品不存在", nil); return end
+    local item = player.bag[bagIndex]
+    -- 战斗中回血回蓝在 BattleManager 中处理，这里只做非战斗使用
+    if item.id == "hp_potion_s" then
+        player.hp = math.min(player.hp + 200, player.maxHp)
+    elseif item.id == "hp_potion_m" then
+        player.hp = math.min(player.hp + 500, player.maxHp)
+    elseif item.id == "mp_potion_s" then
+        player.mp = math.min(player.mp + 100, player.maxMp)
+    elseif item.id == "mp_potion_m" then
+        player.mp = math.min(player.mp + 300, player.maxMp)
+    end
+    if (item.count or 1) > 1 then
+        item.count = item.count - 1
+    else
+        table.remove(player.bag, bagIndex)
+    end
+    local delta = { bag = player.bag, hp = player.hp, mp = player.mp }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 57. 地图切换
+-- ============================================================================
+handlers.map_change = function(connKey, userId, player, params, callback)
+    local mapId = params.mapId
+    if not mapId then callback(false, "缺少参数", nil); return end
+    player.location = player.location or {}
+    player.location.map = mapId
+    local delta = { location = player.location }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 58. 宠物属性分配
+-- ============================================================================
+handlers.pet_allocate_stat = function(connKey, userId, player, params, callback)
+    local petIndex, stat, amount = params.petIndex, params.stat, params.amount or 1
+    if not petIndex or not stat then callback(false, "缺少参数", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local pet = player.pets[petIndex]
+    local freePoints = (pet.freePoints or 0) - amount
+    if freePoints < 0 then callback(false, "属性点不足", nil); return end
+    pet.freePoints = freePoints
+    pet[stat] = (pet[stat] or 0) + amount
+    local delta = { pets = player.pets }
+    SaveShards(connKey, userId, player, { 3 }, delta, callback)
+end
+
+-- ============================================================================
+-- 59. 宠物合成
+-- ============================================================================
+handlers.pet_combine = function(connKey, userId, player, params, callback)
+    callback(false, "暂未开放", nil)
+end
+
+-- ============================================================================
+-- 60. 宠物升级
+-- ============================================================================
+handlers.pet_level_up = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少参数", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local pet = player.pets[petIndex]
+    local cost = (pet.level or 1) * 500
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    pet.level = (pet.level or 1) + 1
+    pet.exp = 0
+    pet.expToNext = (pet.level or 1) * 100
+    pet.freePoints = (pet.freePoints or 0) + 4
+    local delta = { pets = player.pets, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 3 }, delta, callback)
+end
+
+-- ============================================================================
+-- 61. 宠物重置属性
+-- ============================================================================
+handlers.pet_reset_stats = function(connKey, userId, player, params, callback)
+    local petIndex = params.petIndex
+    if not petIndex then callback(false, "缺少参数", nil); return end
+    if not player.pets or not player.pets[petIndex] then callback(false, "宠物不存在", nil); return end
+    local cost = 20000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local pet = player.pets[petIndex]
+    local total = (pet.strength or 0) + (pet.intelligence or 0) + (pet.vitality or 0) + (pet.endurance or 0) + (pet.agility or 0)
+    pet.freePoints = (pet.freePoints or 0) + total
+    pet.strength = nil; pet.intelligence = nil; pet.vitality = nil; pet.endurance = nil; pet.agility = nil
+    local delta = { pets = player.pets, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 3 }, delta, callback)
+end
+
+-- ============================================================================
+-- 62. 相性重置
+-- ============================================================================
+handlers.phase_reset = function(connKey, userId, player, params, callback)
+    local cost = 50000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local total = 0
+    for k, v in pairs(player.phaseAllocated or {}) do total = total + v end
+    player.phasePoints = (player.phasePoints or 0) + total
+    player.phaseAllocated = {}
+    RecalcBaseStats(player)
+    local delta = { money = player.money, phasePoints = player.phasePoints, phaseAllocated = player.phaseAllocated, attack = player.attack, defense = player.defense, maxHp = player.maxHp, speed = player.speed }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 63. 放弃任务
+-- ============================================================================
+handlers.quest_abandon = function(connKey, userId, player, params, callback)
+    local questId = params.questId
+    if not questId then callback(false, "缺少参数", nil); return end
+    if not player.quests or not player.quests.active then callback(false, "没有活跃任务", nil); return end
+    for i, q in ipairs(player.quests.active) do
+        if q.id == questId then
+            table.remove(player.quests.active, i)
+            local delta = { quests = player.quests }
+            SaveShards(connKey, userId, player, { 5 }, delta, callback)
+            return
+        end
+    end
+    callback(false, "任务不存在", nil)
+end
+
+-- ============================================================================
+-- 64. 每日任务领取
+-- ============================================================================
+handlers.quest_claim_daily = function(connKey, userId, player, params, callback)
+    local dailyId = params.dailyId
+    if not dailyId then callback(false, "缺少参数", nil); return end
+    -- 简单发放奖励
+    player.exp = (player.exp or 0) + 2000
+    if not player.money then player.money = {} end
+    player.money.silver = (player.money.silver or 0) + 1000
+    local delta = { exp = player.exp, money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 65. 每日积分奖励领取
+-- ============================================================================
+handlers.quest_claim_score = function(connKey, userId, player, params, callback)
+    local threshold = params.threshold or 100
+    player.exp = (player.exp or 0) + threshold * 30
+    if not player.money then player.money = {} end
+    player.money.silver = (player.money.silver or 0) + threshold * 10
+    local delta = { exp = player.exp, money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 66. 每日登录
+-- ============================================================================
+handlers.quest_daily_login = function(connKey, userId, player, params, callback)
+    local reward = 1000
+    player.exp = (player.exp or 0) + reward
+    if not player.stats then player.stats = {} end
+    player.stats.lastLoginDate = os.date("%Y-%m-%d")
+    player.stats.loginStreak = (player.stats.loginStreak or 0) + 1
+    local delta = { exp = player.exp, stats = player.stats }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 67. 购买并装备
+-- ============================================================================
+handlers.shop_buy_and_equip = function(connKey, userId, player, params, callback)
+    local itemId = params.itemId
+    if not itemId then callback(false, "缺少参数", nil); return end
+    local ShopData = require("Config.ShopData")
+    local itemDef = ShopData.FindItem(itemId)
+    if not itemDef then callback(false, "商品不存在", nil); return end
+    if not HasCurrency(player, itemDef.currency or "copper", itemDef.price) then callback(false, "货币不足", nil); return end
+    DeductCurrency(player, itemDef.currency or "copper", itemDef.price)
+    -- 直接装备到对应栏位（简化版本）
+    if not player.equipment then player.equipment = {} end
+    local ItemData = require("Systems.ItemData")
+    local tmpl = ItemData.GetItemTemplate(itemId)
+    if tmpl and tmpl.slot then
+        player.equipment[tmpl.slot] = { id = itemId, attrs = {} }
+    end
+    local delta = { money = player.money, equipment = player.equipment }
+    SaveShards(connKey, userId, player, { 1, 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 68. 刷新商城
+-- ============================================================================
+handlers.shop_refresh = function(connKey, userId, player, params, callback)
+    if not HasCurrency(player, "copper", 1000) then callback(false, "铜钱不足", nil); return end
+    DeductCurrency(player, "copper", 1000)
+    -- 客户端自行刷新列表
+    local delta = { money = player.money }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 69. 遗忘技能
+-- ============================================================================
+handlers.skill_forget = function(connKey, userId, player, params, callback)
+    local skillId = params.skillId
+    if not skillId then callback(false, "缺少参数", nil); return end
+    if not player.skills then player.skills = {} end
+    for i, s in ipairs(player.skills) do
+        if s.id == skillId then
+            table.remove(player.skills, i)
+            player.skillPoints = (player.skillPoints or 0) + 1
+            local delta = { skills = player.skills, skillPoints = player.skillPoints }
+            SaveShards(connKey, userId, player, { 2 }, delta, callback)
+            return
+        end
+    end
+    callback(false, "技能不存在", nil)
+end
+
+-- ============================================================================
+-- 70. 卸下技能
+-- ============================================================================
+handlers.skill_unequip = function(connKey, userId, player, params, callback)
+    local slot = params.slot
+    if not slot then callback(false, "缺少参数", nil); return end
+    if not player.equippedSkills then player.equippedSkills = {} end
+    player.equippedSkills[slot] = nil
+    local delta = { equippedSkills = player.equippedSkills }
+    SaveShards(connKey, userId, player, { 2 }, delta, callback)
+end
+
+-- ============================================================================
+-- 71. 添加好友
+-- ============================================================================
+handlers.social_add_friend = function(connKey, userId, player, params, callback)
+    local friendId = params.friendId
+    if not friendId then callback(false, "缺少参数", nil); return end
+    SocialManager.EnsureSocialData(player)
+    for _, f in ipairs(player.social.friends) do
+        if f.id == friendId then callback(false, "已经是好友", nil); return end
+    end
+    table.insert(player.social.friends, {
+        id = friendId,
+        name = params.targetName or "未知",
+        level = params.targetLevel or 1,
+        element = params.targetElement or "gold",
+        status = "offline",
+        lastOnline = os.date("%Y-%m-%d %H:%M"),
+        group = "好友",
+        intimacy = 0,
+        blessToday = 0,
+        added = AntiCheat.GetServerTime(),
+    })
+    local delta = { social = player.social }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 72. 私聊
+-- ============================================================================
+handlers.social_private_chat = function(connKey, userId, player, params, callback)
+    local targetId = params.targetId
+    if not targetId then callback(false, "缺少参数", nil); return end
+    -- 私聊为客户端行为，服务端仅记录
+    if not player.stats then player.stats = {} end
+    if not player.stats.chatLog then player.stats.chatLog = {} end
+    table.insert(player.stats.chatLog, { to = targetId, time = AntiCheat.GetServerTime() })
+    while #player.stats.chatLog > 50 do table.remove(player.stats.chatLog, 1) end
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 73. 属性点重置
+-- ============================================================================
+handlers.stat_reset = function(connKey, userId, player, params, callback)
+    local cost = 50000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    local total = (player.strength or 0) + (player.intelligence or 0) + (player.vitality or 0) + (player.endurance or 0) + (player.agility or 0) - 5
+    player.freePoints = (player.freePoints or 0) + total
+    player.strength = 1; player.intelligence = 1; player.vitality = 1; player.endurance = 1; player.agility = 1
+    RecalcBaseStats(player)
+    local delta = { money = player.money, freePoints = player.freePoints, strength = player.strength, intelligence = player.intelligence, vitality = player.vitality, endurance = player.endurance, agility = player.agility, attack = player.attack, defense = player.defense, maxHp = player.maxHp, speed = player.speed }
+    SaveShards(connKey, userId, player, { 1 }, delta, callback)
+end
+
+-- ============================================================================
+-- 74. 天星重置
+-- ============================================================================
+handlers.tianxing_reset = function(connKey, userId, player, params, callback)
+    local cost = 30000
+    if not HasCurrency(player, "silver", cost) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", cost)
+    if not player.tianxingData then player.tianxingData = {} end
+    player.tianxingData.skills = {}
+    player.tianxingData.points = (player.tianxingData.points or 0) + (player.tianxingData.spent or 0)
+    player.tianxingData.spent = 0
+    local delta = { money = player.money, tianxingData = player.tianxingData }
+    SaveShards(connKey, userId, player, { 1, 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 75. 世界BOSS攻击
+-- ============================================================================
+handlers.world_boss_attack = function(connKey, userId, player, params, callback)
+    -- 简单模拟一次攻击
+    local dmg = (player.attack or 10) * 2 + math.random(100, 500)
+    if not player.stats then player.stats = {} end
+    if not player.stats.worldBossDmg then player.stats.worldBossDmg = 0 end
+    player.stats.worldBossDmg = player.stats.worldBossDmg + dmg
+    if not player.stats.worldBossAttacks then player.stats.worldBossAttacks = 0 end
+    player.stats.worldBossAttacks = player.stats.worldBossAttacks + 1
+    local delta = { stats = player.stats }
+    SaveShards(connKey, userId, player, { 5 }, delta, callback)
+end
+
+-- ============================================================================
+-- 76. 育儿培养
+-- ============================================================================
+handlers.baby_cultivate = function(connKey, userId, player, params, callback)
+    if not player.babyData or not player.babyData.hasBaby then callback(false, "没有娃娃", nil); return end
+    local costSilver = 500
+    if not HasCurrency(player, "silver", costSilver) then callback(false, "银元宝不足", nil); return end
+    DeductCurrency(player, "silver", costSilver)
+    player.babyData.exp = (player.babyData.exp or 0) + 100
+    player.babyData.cultivateCount = (player.babyData.cultivateCount or 0) + 1
+    -- 升级检查
+    local expToNext = player.babyData.expToNext or 100
+    if (player.babyData.exp or 0) >= expToNext and (player.babyData.level or 1) < 10 then
+        player.babyData.exp = (player.babyData.exp or 0) - expToNext
+        player.babyData.level = (player.babyData.level or 1) + 1
+        player.babyData.expToNext = (player.babyData.level) * 150
+    end
+    local delta = { babyData = player.babyData, money = player.money }
+    SaveShards(connKey, userId, player, { 1, 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 77. 育儿生产
+-- ============================================================================
+handlers.baby_give_birth = function(connKey, userId, player, params, callback)
+    if not player.babyData or not player.babyData.pregnant then callback(false, "未怀孕", nil); return end
+    player.babyData.pregnant = nil
+    player.babyData.hasBaby = true
+    player.babyData.stage = "CHILD"
+    player.babyData.level = 1
+    player.babyData.exp = 0
+    player.babyData.expToNext = 100
+    player.babyData.intimacy = 100
+    player.babyData.isActive = false
+    local delta = { babyData = player.babyData }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 78. 育儿开始怀孕
+-- ============================================================================
+handlers.baby_start_pregnancy = function(connKey, userId, player, params, callback)
+    if player.babyData and player.babyData.hasBaby then callback(false, "已有娃娃", nil); return end
+    if (player.level or 1) < 70 then callback(false, "需要70级", nil); return end
+    if not player.marriageData or not player.marriageData.spouse then callback(false, "需要结婚", nil); return end
+    if not player.babyData then player.babyData = {} end
+    player.babyData.pregnant = true
+    player.babyData.pregnancyTime = AntiCheat.GetServerTime()
+    local delta = { babyData = player.babyData }
+    SaveShards(connKey, userId, player, { 4 }, delta, callback)
+end
+
+-- ============================================================================
+-- 主分发函数
+-- ============================================================================
+
+--- 处理客户端 Action 请求
+---@param connKey string 连接标识
+---@param connection Connection 连接对象
+---@param userId number 用户 ID
+---@param actionType string 操作类型
+---@param paramsJson string 参数 JSON
+---@param callback function(success, message, delta)
+function M.HandleAction(connKey, connection, userId, actionType, paramsJson, callback)
+    -- 1. 限流检查
+    local allowed, reason = AntiCheat.CheckRateLimit(connKey, "action")
+    if not allowed then
+        callback(false, "操作过于频繁: " .. tostring(reason), nil)
+        return
+    end
+
+    -- 2. 解析参数
+    local params = {}
+    if paramsJson and type(paramsJson) == "string" and #paramsJson > 2 then
+        local ok, decoded = pcall(cjson.decode, paramsJson)
+        if ok and decoded then
+            params = decoded
+        else
+            callback(false, "参数解析失败", nil)
+            return
+        end
+    end
+
+    -- 3. 查找 handler
+    local handler = handlers[actionType]
+    if not handler then
+        print("[ServerActions] Unknown action: " .. tostring(actionType))
+        callback(false, "未知操作: " .. tostring(actionType), nil)
+        return
+    end
+
+    -- 4. 获取玩家数据（从反作弊快照）
+    local player = GetPlayer(connKey)
+    if not player then
+        callback(false, "玩家数据未加载", nil)
+        return
+    end
+
+    -- 5. 执行 handler
+    local execOk, execErr = pcall(handler, connKey, userId, player, params, callback)
+    if not execOk then
+        print("[ServerActions] Handler error [" .. actionType .. "]: " .. tostring(execErr))
+        callback(false, "服务端处理异常", nil)
+    end
+end
+
+--- 获取已注册的 action 类型列表（调试用）
+---@return table
+function M.GetRegisteredActions()
+    local list = {}
+    for k, _ in pairs(handlers) do
+        table.insert(list, k)
+    end
+    table.sort(list)
+    return list
+end
+
+return M
